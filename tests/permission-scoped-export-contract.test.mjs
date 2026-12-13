@@ -77,7 +77,7 @@ test('smoke script tests expected allow/deny scopes for admin, Viewer, Support a
   assert.match(smoke, /ROLLBACK/);
 });
 
-test('search export is fixed and uses stock.search with reports.export for every user', () => {
+test('search export follows the visible business columns and uses stock.search with reports.export for every user', () => {
   const app = read('src/App.tsx');
   for (const handler of ['handleExportarEnderecamento', 'handleExportarEnderecamentoPDF']) {
     const start = app.indexOf(`const ${handler} =`);
@@ -91,7 +91,9 @@ test('search export is fixed and uses stock.search with reports.export for every
   assert.match(projection, /Saldo_Pecas/);
   assert.match(projection, /Ultimo_Responsavel/);
   assert.match(projection, /Observacao/);
-  assert.match(projection, /nunca inclui o identificador técnico/i);
+  assert.match(projection, /never includes|never include|never includes/i);
+  assert.match(projection, /visibleColumnKeys/);
+  assert.match(projection, /getStockSearchExportColumns/);
   assert.doesNotMatch(projection, /includeStockDetails|ID:/);
 });
 

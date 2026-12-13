@@ -23,10 +23,15 @@ import {
   X,
 } from "lucide-react";
 import type { Divergencia, Galpao, HistoricoMov, Product, Restricao, WarehouseSlot } from "../../types";
+import { getE1DivergenceSku, groupDivergences } from "../../lib/divergenceGrouping";
+import { getAuxiliarySlotIdentity, getSlotIdentityMismatch } from "../../data/mockStorage";
+import type { E1SkuCorrectionMetadata } from "../../lib/e1SkuDivergenceCorrection";
 import type { AppUser } from "../AdminUsersManagement";
 import { BaseDeDadosPanel } from "../BaseDeDadosPanel";
 import { WarehouseLayoutPanel } from "../WarehouseLayoutPanel";
 import { StockBalanceHistoryPanel } from "../StockBalanceHistoryPanel";
+import { sortWarehouseSlotsByChacoteDate } from "../../lib/chacoteSorting";
+import { parseChacoteDate } from "../../lib/consultorEngine";
 
 type MobileTab = "endereçamento" | "lançamento" | "divergências" | "histórico" | "ai" | "base" | "configuracao";
 
@@ -44,6 +49,7 @@ interface MobileShellProps {
   showStockDetailsInSearch: boolean;
   showSlotMetadataInSearch: boolean;
   canResolveDivergences: boolean;
+  canReclassifyIdentity: boolean;
   canViewStock: boolean;
   canViewLaunch: boolean;
   canViewDivergences: boolean;
@@ -70,7 +76,21 @@ interface MobileShellProps {
   onTransferPosition: (sourceId: string, destinationId: string, observation: string) => Promise<boolean>;
   onResolveDivergencia: (
     divergence: Divergencia,
-    action: "zerar",
+    action: "sobrescrever" | "zerar",
+    observacao: string
+  ) => Promise<boolean>;
+  onResolveE1SkuDivergencia: (
+    divergence: Divergencia,
+    sku: string,
+    physicalBalance: number,
+    physicalCountConfirmed: boolean,
+    metadataForNewSlot: E1SkuCorrectionMetadata | undefined,
+    observacao: string
+  ) => Promise<boolean>;
+  onReclassifyAuxiliaryIdentity: (
+    slot: WarehouseSlot,
+    targetGalpao: Galpao,
+    targetRestricao: Restricao,
     observacao: string
   ) => Promise<boolean>;
   chatMessages: Array<{ sender: string; text: string }>;
@@ -152,54 +172,6 @@ const parseTypedChacoteDate = (value: string): number | null => {
     : null;
 };
 
-const parseChacoteDate = (value: string): number | null => {
-  const clean = value.trim();
-  if (!clean) return null;
-
-  let year: number;
-  let month: number;
-  let day: number;
-
-  const isoMatch = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/.exec(clean);
-  if (isoMatch) {
-    year = Number(isoMatch[1]);
-    month = Number(isoMatch[2]);
-    day = Number(isoMatch[3]);
-  } else {
-    const brMatch = /^(\d{1,2})[\/-](\d{1,2})[\/-](\d{2}|\d{4})$/.exec(clean);
-    if (!brMatch) return null;
-
-    day = Number(brMatch[1]);
-    month = Number(brMatch[2]);
-    year = Number(brMatch[3]);
-    if (year < 100) year += 2000;
-  }
-
-  if (
-    !Number.isInteger(year) ||
-    !Number.isInteger(month) ||
-    !Number.isInteger(day) ||
-    month < 1 ||
-    month > 12 ||
-    day < 1 ||
-    day > 31
-  ) {
-    return null;
-  }
-
-  const timestamp = Date.UTC(year, month - 1, day);
-  const date = new Date(timestamp);
-
-  if (
-    date.getUTCFullYear() !== year ||
-    date.getUTCMonth() !== month - 1 ||
-    date.getUTCDate() !== day
-  ) {
-    return null;
-  }
-
-  return timestamp;
-};
 
 export function MobileShell({
   currentUser,
@@ -215,6 +187,7 @@ export function MobileShell({
   showStockDetailsInSearch,
   showSlotMetadataInSearch,
   canResolveDivergences,
+  canReclassifyIdentity,
   canViewStock,
   canViewLaunch,
   canViewDivergences,
@@ -230,6 +203,8 @@ export function MobileShell({
   onUnitaryLaunch,
   onTransferPosition,
   onResolveDivergencia,
+  onResolveE1SkuDivergencia,
+  onReclassifyAuxiliaryIdentity,
   chatMessages,
   chatInput,
   onChatInputChange,
@@ -283,6 +258,16 @@ export function MobileShell({
 
   const [selectedDivergenciaId, setSelectedDivergenciaId] = useState<string | null>(null);
   const [divergenciaResolveObservacao, setDivergenciaResolveObservacao] = useState("");
+  const [e1SkuInput, setE1SkuInput] = useState("");
+  const [e1PhysicalBalanceInput, setE1PhysicalBalanceInput] = useState("");
+  const [e1PhysicalCountConfirmed, setE1PhysicalCountConfirmed] = useState(false);
+  const [e1NewGalpao, setE1NewGalpao] = useState<Galpao>("3");
+  const [e1NewRestricao, setE1NewRestricao] = useState<Restricao>("nenhuma");
+  const [e1NewChacote, setE1NewChacote] = useState("");
+  const [reclassSlotId, setReclassSlotId] = useState<string | null>(null);
+  const [reclassGalpao, setReclassGalpao] = useState<Galpao>("12");
+  const [reclassRestricao, setReclassRestricao] = useState<Restricao>("autorizacao");
+  const [reclassObservacao, setReclassObservacao] = useState("");
   const [resolvingDivergencia, setResolvingDivergencia] = useState(false);
   const [keyboardOpen, setKeyboardOpen] = useState(false);
   const [keyboardHeight, setKeyboardHeight] = useState(0);
@@ -383,21 +368,17 @@ export function MobileShell({
         return true;
       });
 
+    if (searchSort === "chacoteAsc" || searchSort === "chacoteDesc") {
+      return sortWarehouseSlotsByChacoteDate(
+        filtered,
+        searchSort === "chacoteAsc" ? "asc" : "desc",
+      ).slice(0, 50);
+    }
+
     return filtered
       .sort((a, b) => {
         if (searchSort === "qtyAsc") return a.saldo - b.saldo;
         if (searchSort === "qtyDesc") return b.saldo - a.saldo;
-
-        if (searchSort === "chacoteAsc" || searchSort === "chacoteDesc") {
-          const aTime = a.dataChacote ? parseChacoteDate(a.dataChacote) : null;
-          const bTime = b.dataChacote ? parseChacoteDate(b.dataChacote) : null;
-
-          if (aTime === null && bTime === null) return 0;
-          if (aTime === null) return -1;
-          if (bTime === null) return 1;
-
-          return searchSort === "chacoteAsc" ? aTime - bTime : bTime - aTime;
-        }
 
         return (
           a.estoque.localeCompare(b.estoque, "pt-BR", { numeric: true }) ||
@@ -528,31 +509,16 @@ export function MobileShell({
     [divergencias]
   );
 
-  const groupedOpenDivergencias = useMemo(() => {
-    const groups = new Map<string, Divergencia[]>();
+  const groupedOpenDivergencias = useMemo(
+    () => groupDivergences(openDivergencias),
+    [openDivergencias]
+  );
 
-    openDivergencias.forEach(div => {
-      const key = `${div.estoque}|${div.modulo}|${div.posicao || ""}`;
-      const group = groups.get(key);
-
-      if (group) {
-        group.push(div);
-      } else {
-        groups.set(key, [div]);
-      }
-    });
-
-    return Array.from(groups.values()).sort((a, b) => {
-      const firstA = a[0];
-      const firstB = b[0];
-
-      return (
-        firstA.estoque.localeCompare(firstB.estoque, "pt-BR", { numeric: true }) ||
-        firstA.modulo.localeCompare(firstB.modulo, "pt-BR", { numeric: true }) ||
-        (firstA.posicao || "").localeCompare(firstB.posicao || "", "pt-BR", { numeric: true })
-      );
-    });
-  }, [openDivergencias]);
+  const identityMismatchSlots = useMemo(() => slots.filter(slot => {
+    if (!slot.id.includes("::ITEM::")) return false;
+    const mismatch = getSlotIdentityMismatch(slot);
+    return Boolean(mismatch && mismatch.toLowerCase().includes("restrição armazenada"));
+  }), [slots]);
 
   const selectedDivergencia = selectedDivergenciaId
     ? divergencias.find(div => div.id === selectedDivergenciaId) ?? null
@@ -561,6 +527,36 @@ export function MobileShell({
   const openDivergenciaCorrection = (div: Divergencia) => {
     setSelectedDivergenciaId(div.id);
     setDivergenciaResolveObservacao("");
+    if (String(div.estoque).replace(/^E/i, "") === "1") {
+      const inferredSku = getE1DivergenceSku(div) ?? "";
+      setE1SkuInput(inferredSku);
+      // Exige digitação da contagem física; não pré-preencher com o saldo lógico.
+      setE1PhysicalBalanceInput("");
+      setE1PhysicalCountConfirmed(false);
+      setE1NewGalpao("3");
+      setE1NewRestricao("nenhuma");
+      setE1NewChacote("");
+    }
+  };
+
+  const openAuxiliaryReclassification = (slot: WarehouseSlot) => {
+    setReclassSlotId(slot.id);
+    setReclassGalpao((slot.galpao === "12" ? "12" : "3") as Galpao);
+    setReclassRestricao((slot.restricao || "autorizacao") as Restricao);
+    setReclassObservacao("");
+  };
+
+  const submitAuxiliaryReclassification = async () => {
+    if (!canReclassifyIdentity || resolvingDivergencia || !reclassSlotId) return;
+    const slot = slots.find(item => item.id === reclassSlotId);
+    if (!slot) return;
+    setResolvingDivergencia(true);
+    try {
+      const saved = await onReclassifyAuxiliaryIdentity(slot, reclassGalpao, reclassRestricao, reclassObservacao.trim());
+      if (saved) setReclassSlotId(null);
+    } finally {
+      setResolvingDivergencia(false);
+    }
   };
 
   const closeDivergenciaCorrection = () => {
@@ -574,15 +570,32 @@ export function MobileShell({
     setResolvingDivergencia(true);
 
     try {
-      const saved = await onResolveDivergencia(
-        selectedDivergencia,
-        "zerar",
-        divergenciaResolveObservacao.trim()
-      );
-
-      if (saved) {
-        setSelectedDivergenciaId(null);
+      let saved = false;
+      if (String(selectedDivergencia.estoque).replace(/^E/i, "") === "1") {
+        const inferredSku = getE1DivergenceSku(selectedDivergencia);
+        if (!inferredSku || inferredSku !== e1SkuInput.trim().toUpperCase()) {
+          alert("O SKU desta divergência não está identificado de forma inequívoca. A correção foi bloqueada para evitar alterar o item errado.");
+          return;
+        }
+        const balance = Number(e1PhysicalBalanceInput);
+        if (!/^\d+$/.test(e1PhysicalBalanceInput.trim()) || !Number.isSafeInteger(balance) || balance < 0) {
+          alert("Informe o saldo físico contado em peças inteiras, incluindo zero.");
+          return;
+        }
+        if (!e1PhysicalCountConfirmed) {
+          alert("Confirme que a contagem física deste SKU foi realizada.");
+          return;
+        }
+        const skuValue = e1SkuInput.trim().toUpperCase();
+        const currentSlot = slots.find(slot => slot.estoque === "1" && normalizeModule(slot.modulo) === normalizeModule(selectedDivergencia.modulo) && slot.referencia.toUpperCase() === skuValue);
+        const metadataForNewSlot = balance > 0 && !currentSlot
+          ? { galpao: e1NewGalpao, restricao: e1NewRestricao, dataChacote: e1NewChacote.trim() } as E1SkuCorrectionMetadata
+          : undefined;
+        saved = await onResolveE1SkuDivergencia(selectedDivergencia, skuValue, balance, e1PhysicalCountConfirmed, metadataForNewSlot, divergenciaResolveObservacao.trim());
+      } else {
+        saved = await onResolveDivergencia(selectedDivergencia, "zerar", divergenciaResolveObservacao.trim());
       }
+      if (saved) setSelectedDivergenciaId(null);
     } finally {
       setResolvingDivergencia(false);
     }
@@ -1814,12 +1827,32 @@ export function MobileShell({
               </div>
             </div>
 
+            {identityMismatchSlots.length > 0 && (
+              <section className="space-y-2 rounded-2xl border border-amber-200 bg-amber-50 p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <h2 className="text-xs font-black uppercase text-amber-900">Identidades inconsistentes</h2>
+                  <span className="rounded-full bg-amber-100 px-2 py-1 text-[10px] font-black text-amber-900">{identityMismatchSlots.length}</span>
+                </div>
+                <p className="text-[10px] leading-relaxed text-amber-800">Estes itens têm restrição gravada diferente da restrição codificada no ID e precisam ser reclassificados.</p>
+                {identityMismatchSlots.map(slot => {
+                  const identity = getAuxiliarySlotIdentity(slot.id);
+                  return (
+                    <div key={slot.id} className="rounded-xl border border-amber-200 bg-white p-3">
+                      <div className="text-xs font-black text-slate-800">E{slot.estoque} / M{slot.modulo} / {slot.posicao} • SKU {slot.referencia}</div>
+                      <div className="mt-1 text-[10px] text-amber-800">ID: {identity?.restricao} • Salvo: {slot.restricao} • {slot.saldo.toLocaleString("pt-BR")} peças</div>
+                      {canReclassifyIdentity && <button type="button" onClick={() => openAuxiliaryReclassification(slot)} className="mt-2 min-h-10 w-full rounded-lg bg-amber-700 px-3 text-[10px] font-black uppercase text-white">Reclassificar identidade</button>}
+                    </div>
+                  );
+                })}
+              </section>
+            )}
+
             {groupedOpenDivergencias.map(group => {
-              const div = group[0];
-              const divergenceCount = group.length;
+              const div = group;
+              const divergenceCount = group.qtdDivergencias;
 
               return (
-                <article key={`${div.estoque}-${div.modulo}-${div.posicao || "RUA"}`} className="rounded-2xl border border-red-100 bg-white p-4 shadow-sm">
+                <article key={div.id} className="rounded-2xl border border-red-100 bg-white p-4 shadow-sm">
                   <div className="flex items-start justify-between gap-3">
                     <div>
                       <div className="font-mono text-xs font-black text-red-700">{div.id}</div>
@@ -1832,7 +1865,7 @@ export function MobileShell({
 
                 {divergenceCount > 1 && (
                   <div className="mt-2 rounded-xl bg-red-50 px-3 py-2 text-xs font-black text-red-700">
-                    {divergenceCount} divergências abertas nesta posição
+                    {divergenceCount} divergências abertas {String(div.estoque).replace(/^E/i, "") === "1" ? "para este SKU" : "nesta posição"}
                   </div>
                 )}
 
@@ -1840,7 +1873,7 @@ export function MobileShell({
                   <div className="rounded-xl bg-slate-50 p-3">
                     <span className="block text-[9px] font-black uppercase text-slate-400">Local</span>
                     <span className="mt-1 block font-mono font-black text-slate-700">
-                      E{div.estoque} / M{div.modulo} / {div.posicao || "Rua"}
+                      E{div.estoque} / M{div.modulo} / {String(div.estoque).replace(/^E/i, "") === "1" ? `SKU ${group.groupSku ?? "não identificado"}` : (div.posicao || "Rua")}
                     </span>
                   </div>
                   <div className="rounded-xl bg-slate-50 p-3">
@@ -1922,14 +1955,31 @@ export function MobileShell({
                     )}
                   </div>
 
-                  <div className="mt-4 rounded-xl border border-amber-200 bg-amber-50 p-3">
-                    <div className="text-xs font-black uppercase text-amber-900">Zerar endereço (vaga limpa)</div>
-                    <p className="mt-1 text-[10px] font-medium leading-relaxed text-amber-800">
-                      Use somente após confirmar fisicamente que a posição está vazia. Serão registradas as saídas dos saldos cadastrados,
-                      a linha-base ficará com saldo zero, os auxiliares serão removidos e todas as divergências ainda abertas desta posição serão encerradas.
-                      Depois, faça a entrada correta pelo fluxo normal.
-                    </p>
-                  </div>
+                  {String(selectedDivergencia.estoque).replace(/^E/i, "") === "1" ? (
+                    <div className="mt-4 space-y-3 rounded-xl border border-blue-200 bg-blue-50 p-3">
+                      <div className="text-xs font-black uppercase text-blue-900">Correção física E1 por SKU</div>
+                      <p className="text-[10px] leading-relaxed text-blue-800">Informe o saldo físico contado deste SKU no módulo. Os demais SKUs da rua permanecem inalterados.</p>
+                      {getE1DivergenceSku(selectedDivergencia) ? (
+                        <label className="block"><span className="mb-1 block text-[9px] font-black uppercase text-slate-500">SKU identificado</span><input value={getE1DivergenceSku(selectedDivergencia) ?? ""} readOnly disabled className="w-full rounded-xl border border-slate-200 bg-slate-100 px-3 py-2 text-sm font-bold" /></label>
+                      ) : (
+                        <p className="rounded-xl border border-amber-300 bg-amber-50 p-3 text-[10px] font-bold text-amber-900">Não foi possível identificar um único SKU nos registros desta divergência. A correção fica bloqueada para evitar ajustar o item errado.</p>
+                      )}
+                      <label className="block"><span className="mb-1 block text-[9px] font-black uppercase text-slate-500">Saldo físico contado (peças)</span><input type="number" min="0" step="1" value={e1PhysicalBalanceInput} onChange={event => { setE1PhysicalBalanceInput(event.target.value); setE1PhysicalCountConfirmed(false); }} disabled={resolvingDivergencia} className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm font-bold" /></label>
+                      <label className="flex items-start gap-2 rounded-xl border border-blue-200 bg-white p-3 text-[10px] font-bold text-blue-900"><input type="checkbox" checked={e1PhysicalCountConfirmed} onChange={event => setE1PhysicalCountConfirmed(event.target.checked)} disabled={resolvingDivergencia || !/^\d+$/.test(e1PhysicalBalanceInput.trim())} className="mt-0.5" />Confirmo que realizei a contagem física deste SKU neste módulo.</label>
+                      {(() => { const existing = slots.find(slot => slot.estoque === "1" && normalizeModule(slot.modulo) === normalizeModule(selectedDivergencia.modulo) && slot.referencia.toUpperCase() === e1SkuInput.trim().toUpperCase()); return existing ? <p className="text-[10px] text-blue-800">Saldo atual: <strong>{existing.saldo.toLocaleString("pt-BR")} pçs</strong>{/^\d+$/.test(e1PhysicalBalanceInput.trim()) ? <> • Diferença: <strong>{(Number(e1PhysicalBalanceInput) - existing.saldo).toLocaleString("pt-BR")} pçs</strong></> : " • Informe a contagem física para calcular a diferença."}</p> : Number(e1PhysicalBalanceInput) > 0 ? (
+                        <div className="grid grid-cols-2 gap-2 rounded-xl bg-white p-2">
+                          <label className="text-[9px] font-bold text-slate-600">Galpão<select value={e1NewGalpao} onChange={event => { const value=event.target.value as Galpao; setE1NewGalpao(value); if(value==="12") setE1NewRestricao("autorizacao"); }} className="mt-1 w-full rounded-lg border border-slate-200 p-2 text-xs"><option value="3">3</option><option value="12">12</option></select></label>
+                          <label className="text-[9px] font-bold text-slate-600">Restrição<select value={e1NewRestricao} onChange={event => setE1NewRestricao(event.target.value as Restricao)} className="mt-1 w-full rounded-lg border border-slate-200 p-2 text-xs"><option value="nenhuma">Nenhuma</option><option value="teste">Teste</option><option value="autorizacao">Autorização</option><option value="outra">Outra</option></select></label>
+                          <label className="col-span-2 text-[9px] font-bold text-slate-600">Data Chacote<input value={e1NewChacote} onChange={event => setE1NewChacote(event.target.value)} placeholder="DD/MM/AAAA ou NT" className="mt-1 w-full rounded-lg border border-slate-200 p-2 text-xs" /></label>
+                        </div>
+                      ) : null; })()}
+                    </div>
+                  ) : (
+                    <div className="mt-4 rounded-xl border border-amber-200 bg-amber-50 p-3">
+                      <div className="text-xs font-black uppercase text-amber-900">Zerar endereço (vaga limpa)</div>
+                      <p className="mt-1 text-[10px] font-medium leading-relaxed text-amber-800">Use somente após confirmar fisicamente que a posição está vazia. Serão registradas as saídas dos saldos cadastrados, a linha-base ficará com saldo zero, os auxiliares serão removidos e todas as divergências ainda abertas desta posição serão encerradas. Depois, faça a entrada correta pelo fluxo normal.</p>
+                    </div>
+                  )}
 
                   <label className="mt-3 block">
                     <span className="mb-1 block text-[9px] font-black uppercase text-slate-500">Observação (opcional)</span>
@@ -1954,16 +2004,41 @@ export function MobileShell({
                     </button>
                     <button
                       type="button"
-                      disabled={resolvingDivergencia}
+                      disabled={resolvingDivergencia || (String(selectedDivergencia.estoque).replace(/^E/i, "") === "1" &&
+                        (getE1DivergenceSku(selectedDivergencia) === null || !/^\d+$/.test(e1PhysicalBalanceInput.trim()) || !e1PhysicalCountConfirmed))}
                       onClick={() => void submitDivergenciaCorrection()}
                       className="min-h-12 flex-1 rounded-xl bg-red-600 text-xs font-black uppercase text-white shadow-sm disabled:opacity-40"
                     >
-                      {resolvingDivergencia ? "Salvando..." : "Confirmar zeramento"}
+                      {resolvingDivergencia ? "Salvando..." : (String(selectedDivergencia.estoque).replace(/^E/i, "") === "1" ? "Confirmar correção E1" : "Confirmar zeramento")}
                     </button>
                   </div>
                 </div>
               </div>
             )}
+
+            {reclassSlotId && (() => {
+              const slot = slots.find(item => item.id === reclassSlotId);
+              const identity = slot ? getAuxiliarySlotIdentity(slot.id) : null;
+              if (!slot || !identity) return null;
+              return (
+                <div className="fixed inset-0 z-[60] flex items-end justify-center bg-slate-950/60 p-3">
+                  <div className="max-h-[88vh] w-full space-y-4 overflow-y-auto rounded-3xl bg-white p-5 shadow-2xl">
+                    <div><div className="text-[10px] font-black uppercase text-amber-700">Auditoria de identidade</div><h2 className="mt-1 text-lg font-black text-slate-900">Reclassificar item auxiliar</h2></div>
+                    <div className="rounded-xl bg-slate-50 p-3 text-xs space-y-1">
+                      <div><strong>Endereço:</strong> E{slot.estoque} / M{slot.modulo} / {slot.posicao}</div><div><strong>SKU:</strong> {slot.referencia} • <strong>Saldo:</strong> {slot.saldo.toLocaleString("pt-BR")} peças</div>
+                      <div className="break-all text-[10px]"><strong>ID atual:</strong> {slot.id}</div><div><strong>ID indica:</strong> {identity.restricao} • <strong>Cadastro:</strong> {slot.restricao}</div>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <label className="text-[9px] font-black uppercase text-slate-500">Galpão<select value={reclassGalpao} onChange={event => { const value=event.target.value as Galpao; setReclassGalpao(value); if(value==="12") setReclassRestricao("autorizacao"); }} className="mt-1 w-full rounded-xl border border-slate-200 bg-white p-3 text-xs"><option value="3">3</option><option value="12">12</option></select></label>
+                      <label className="text-[9px] font-black uppercase text-slate-500">Restrição correta<select value={reclassRestricao} onChange={event => setReclassRestricao(event.target.value as Restricao)} className="mt-1 w-full rounded-xl border border-slate-200 bg-white p-3 text-xs"><option value="nenhuma">Nenhuma</option><option value="teste">Teste</option><option value="autorizacao">Autorização</option><option value="outra">Outra</option></select></label>
+                    </div>
+                    <label className="block text-[9px] font-black uppercase text-slate-500">Observação<textarea rows={2} value={reclassObservacao} onChange={event => setReclassObservacao(event.target.value)} className="mt-1 w-full rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs" /></label>
+                    <p className="text-[10px] leading-relaxed text-amber-800">O saldo e o histórico anterior serão preservados. A alteração será registrada em uma única transação.</p>
+                    <div className="flex gap-2"><button type="button" disabled={resolvingDivergencia} onClick={() => setReclassSlotId(null)} className="min-h-12 flex-1 rounded-xl border border-slate-200 bg-white text-xs font-black uppercase text-slate-600">Cancelar</button><button type="button" disabled={resolvingDivergencia} onClick={() => void submitAuxiliaryReclassification()} className="min-h-12 flex-1 rounded-xl bg-amber-700 text-xs font-black uppercase text-white">{resolvingDivergencia ? "Salvando..." : "Confirmar reclassificação"}</button></div>
+                  </div>
+                </div>
+              );
+            })()}
 
             {openDivergencias.length === 0 && (
               <div className="rounded-2xl border border-dashed border-emerald-200 bg-emerald-50 p-8 text-center">

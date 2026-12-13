@@ -24,6 +24,13 @@
     "noEmit": true
   },
   "exclude": [
-    "supabase/functions"
+    "supabase/functions",
+    "node_modules",
+    "dist",
+    "coverage"
+  ],
+  "include": [
+    "src",
+    "vite.config.ts"
   ]
 }

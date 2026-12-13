@@ -14,7 +14,8 @@ import autoTable from "jspdf-autotable";
 import * as XLSX from "xlsx";
 import { supabase } from './lib/supabase';
 import type { PermissionKey } from "./constants/permissionCatalog.ts";
-import { createStockSearchSpreadsheetRow, createStockSearchPdfRow, getStockSearchPdfHeaders } from "./lib/stockSearchExportProjection";
+import { createStockSearchSpreadsheetRow, createStockSearchPdfRow, getStockSearchPdfHeaders, getStockSearchExportColumns, getStockSearchSpreadsheetColumnWidths } from "./lib/stockSearchExportProjection";
+import { toggleSearchSortRules } from "./lib/searchSort";
 import {
   checkCurrentAppPermission,
   checkCurrentAppPermissions,
@@ -35,6 +36,8 @@ import {
 import { findCorroboratedDivergenceSlot } from "./lib/divergenceResolution";
 import { buildMapQuickCorrectionPlan, isMapQuickCorrectionSnapshotCurrent } from "./lib/mapQuickCorrection";
 import { buildZeroPhysicalAddressPlan, ZeroPhysicalAddressPlanError } from "./lib/zeroPhysicalAddressPlan";
+import { buildE1SkuDivergenceCorrectionPlan, E1SkuCorrectionPlanError, type E1SkuCorrectionMetadata } from "./lib/e1SkuDivergenceCorrection";
+import { assertAuxiliaryReclassificationDivergencesMatchSlot, buildAuxiliaryIdentityReclassificationPlan } from "./lib/auxiliaryIdentityReclassification";
 import { 
   processLancamentosInSequence,
   processTransferenciaPosicao,
@@ -60,6 +63,20 @@ import { PRODUCT_CATALOG, findProductInList } from "./data/products";
 import { normalizeRole, canExecuteOperations, isAdmin, isReadOnlyRole } from "./constants/permissions";
 import { DashboardCards } from "./components/DashboardCards";
 import { StockBalanceHistoryPanel } from "./components/StockBalanceHistoryPanel";
+import { AdvancedTableToolbar } from "./components/AdvancedTableToolbar";
+import { useAdvancedTablePreferences } from "./hooks/useAdvancedTablePreferences";
+import {
+  applyAdvancedTableFilters,
+  formatAdvancedTableAddress,
+  normalizeAdvancedModuleNumber,
+  getAdvancedTableOperatorLabel,
+} from "./lib/advancedTableModel";
+import {
+  DAILY_STOCK_HISTORY_TABLE_COLUMNS,
+  MOVEMENT_HISTORY_TABLE_COLUMNS,
+  STOCK_SEARCH_TABLE_COLUMNS,
+  UNITARY_POSITION_TABLE_COLUMNS,
+} from "./lib/advancedTableColumns";
 import { InteractiveMapa } from "./components/InteractiveMapa";
 import { AdminUsersManagement, AppUser } from "./components/AdminUsersManagement";
 import { DivergenciasPanel } from "./components/DivergenciasPanel";
@@ -84,6 +101,7 @@ import {
   ShieldAlert, 
   Printer, 
   FileSpreadsheet, 
+  FileText,
   Check, 
   Trash2, 
   Upload, 
@@ -102,6 +120,7 @@ const HISTORY_PAGE_SIZE = 1000;
 const MAX_READ_PAGES = 50; // Limite defensivo: no máximo 50 páginas (50.000 registros) por carga.
 const HISTORY_DASHBOARD_DAYS = 60;
 const PRODUCT_SEARCH_PAGE_SIZE = 100;
+const UNITARY_POSITION_PAGE_SIZE = 100;
 
 const CONSULTOR_QUICK_QUESTIONS = {
   "Operação e Endereçamento": [
@@ -429,6 +448,31 @@ const normalizeHistoricalModule = (value: string): string => {
 
 const normalizeHistoricalPosition = (value: string): string =>
   String(value ?? "").trim().toUpperCase();
+
+const getSlotAdvancedTableValue = (slot: WarehouseSlot, key: string): unknown => {
+  switch (key) {
+    case "galpao": return slot.galpao || "3";
+    case "restricao": return slot.restricao || "nenhuma";
+    case "modulo": return normalizeAdvancedModuleNumber(slot.modulo);
+    case "endereco": return formatAdvancedTableAddress(slot.estoque, slot.modulo, slot.posicao);
+    case "ultimaMov": return slot.ultimaData || "";
+    case "responsavel": return slot.ultimoResponsavel || "";
+    case "ultimoResponsavel": return slot.ultimoResponsavel || "";
+    default: return (slot as unknown as Record<string, unknown>)[key];
+  }
+};
+
+const getMovementAdvancedTableValue = (movement: HistoricoMov, key: string): unknown => {
+  switch (key) {
+    case "estoque": return String(movement.estoque || "").replace(/^E/i, "");
+    case "galpao": return movement.galpao || "3";
+    case "modulo": return normalizeAdvancedModuleNumber(movement.modulo);
+    case "endereco": return formatAdvancedTableAddress(movement.estoque, movement.modulo, movement.posicao);
+    case "posicao": return movement.posicao || "";
+    case "restricao": return movement.restricao || "nenhuma";
+    default: return (movement as unknown as Record<string, unknown>)[key];
+  }
+};
 
 const normalizeHistoricalRestriction = (value?: string): string => {
   const restriction = String(value ?? "nenhuma").trim().toLowerCase();
@@ -1470,7 +1514,7 @@ useEffect(() => {
     scheduleOfflineSnapshot();
   };
 
-  const startInitialLoad = (reason: "initial" | "fallback" | "reconnect" = "initial") => {
+  const startInitialLoad = (reason: "initial" | "fallback" | "reconnect" | "manual" = "initial") => {
     if (!active) return;
     if (initialLoadInFlight) {
       if (reason === "reconnect") resyncAfterLoad = true;
@@ -1546,6 +1590,9 @@ useEffect(() => {
       });
   };
 
+  const refreshActiveSlots = () => startInitialLoad("manual");
+  refreshSlotsRef.current = refreshActiveSlots;
+
   const channel = supabase
     .channel("slots-search-live")
     .on(
@@ -1603,6 +1650,7 @@ useEffect(() => {
     pendingSlotChanges.clear();
     changesDuringInitialLoad.clear();
     slotsRealtimeStatusRef.current = "inactive";
+    if (refreshSlotsRef.current === refreshActiveSlots) refreshSlotsRef.current = null;
     void supabase.removeChannel(channel);
   };
 }, [
@@ -2253,6 +2301,7 @@ const deleteProduct = async (
   // --- CORE SYSTEM DATA PERSISTENCE ---
   const [slots, setSlots] = useState<WarehouseSlot[]>([]);
   const slotsRef = useRef<WarehouseSlot[]>([]);
+  const refreshSlotsRef = useRef<(() => void) | null>(null);
   const slotsRealtimeStatusRef = useRef<"inactive" | "syncing" | "ready" | "stale" | "denied">("inactive");
   const divergenciasRealtimeStatusRef = useRef<"inactive" | "syncing" | "ready" | "stale" | "denied">("inactive");
 
@@ -2349,14 +2398,20 @@ const deleteProduct = async (
     const result = data as { success?: boolean; code?: string; message?: string } | null;
 
     if (error || result?.success !== true) {
-      console.error("Edição de metadados não confirmada:", {
-        code: result?.code ?? error?.code,
-        message: result?.message ?? error?.message,
-      });
-      alert(
-        "Não foi possível confirmar a edição dos metadados. Atualize o endereço e tente novamente. " +
-        "Nenhum saldo ou SKU foi alterado por este fluxo."
-      );
+      const code = String(result?.code ?? error?.code ?? "");
+      const message = String(result?.message ?? error?.message ?? "");
+      console.error("Edição de metadados não confirmada:", { code, message });
+      if (["AUXILIARY_IDENTITY_INCONSISTENT", "IDENTITY_RECLASSIFICATION_REQUIRED", "AUXILIARY_ID_ADDRESS_MISMATCH"].includes(code)) {
+        alert(
+          "Este item possui uma identidade de endereço inconsistente. A edição comum foi bloqueada para proteger o saldo e o histórico. " +
+          "Abra a aba Divergências e utilize Reclassificar identidade. Nenhum saldo foi alterado."
+        );
+      } else {
+        alert(
+          "Não foi possível confirmar a edição dos metadados. Atualize o endereço e tente novamente. " +
+          "Nenhum saldo ou SKU foi alterado por este fluxo."
+        );
+      }
       return false;
     }
 
@@ -3277,6 +3332,288 @@ const deleteProduct = async (
     return true;
   };
 
+  const handleResolveE1SkuDivergencia = async (
+    div: Divergencia,
+    skuValue: string,
+    physicalBalance: number,
+    physicalCountConfirmed: boolean,
+    metadataForNewSlot: E1SkuCorrectionMetadata | undefined,
+    observationValue: string,
+  ): Promise<boolean> => {
+    if (!currentUser) {
+      alert("Não foi possível identificar a sessão atual. Atualize o aplicativo e tente novamente.");
+      return false;
+    }
+    if (slotsRealtimeStatusRef.current !== "ready" || divergenciasRealtimeStatusRef.current !== "ready") {
+      alert("O estoque ou as divergências ainda não estão sincronizados. Atualize os dados antes de corrigir o SKU.");
+      return false;
+    }
+    if (!navigator.onLine) {
+      alert("A correção física E1 exige conexão com o Supabase. Nenhum dado foi alterado.");
+      return false;
+    }
+    for (const permission of ["divergences.view", "stock.physical_correction", "divergences.resolve"] as const) {
+      if (!(await requestAppMutationPermission(permission, "corrigir divergência E1 por SKU"))) return false;
+    }
+
+    const moduleRaw = String(div.modulo ?? "").trim().toUpperCase().replace(/^[RM]/, "");
+    const module = /^\d+$/.test(moduleRaw) ? String(Number(moduleRaw)) : moduleRaw;
+    if (!/^\d+$/.test(module) || Number(module) <= 0 || String(div.estoque).replace(/^E/i, "") !== "1") {
+      alert("A divergência selecionada não é uma ocorrência E1 válida.");
+      return false;
+    }
+
+    const loadCompleteModuleRows = async <T,>(table: "slots" | "divergencias", operationPrefix: string): Promise<T[]> => {
+      const rows: T[] = [];
+      let from = 0;
+      let complete = false;
+      for (let page = 0; page < MAX_READ_PAGES; page += 1) {
+        const response = await guardedSupabaseRequest(`${operationPrefix}:${module}:${from}`, () => {
+          let query = supabase.from(table).select("*").eq("estoque", "1").eq("modulo", module);
+          if (table === "divergencias") query = query.eq("status", "Aberta");
+          return query.order("id", { ascending: true }).range(from, from + HISTORY_PAGE_SIZE - 1);
+        }, operationPrefix);
+        if (response.error || !Array.isArray(response.data)) {
+          throw new Error(response.error?.message || `O Supabase não confirmou a leitura completa de ${table} do módulo ${module}.`);
+        }
+        rows.push(...response.data as T[]);
+        if (response.data.length < HISTORY_PAGE_SIZE) {
+          complete = true;
+          break;
+        }
+        from += HISTORY_PAGE_SIZE;
+      }
+      if (!complete) throw new Error(`A leitura de ${table} do módulo ${module} excedeu o limite de páginas. A correção foi bloqueada.`);
+      return rows;
+    };
+
+    try {
+      const [rawSlots, rawDivergencias] = await Promise.all([
+        loadCompleteModuleRows<WarehouseSlot>("slots", "e1-correction.slots"),
+        loadCompleteModuleRows<any>("divergencias", "e1-correction.divergencias"),
+      ]);
+      const moduleDivergences = rawDivergencias
+        .map(normalizeDivergenciaRow)
+        .filter((item): item is Divergencia => Boolean(item));
+      const correctionId = globalThis.crypto?.randomUUID?.();
+      if (!correctionId) throw new Error("O navegador não disponibilizou um identificador seguro para a correção.");
+
+      const plan = buildE1SkuDivergenceCorrectionPlan({
+        divergence: div,
+        moduleSlots: rawSlots,
+        moduleDivergences,
+        products: productsList,
+        sku: skuValue,
+        physicalBalance,
+        physicalCountConfirmed,
+        metadataForNewSlot,
+        correctionId,
+        operator: currentUser.name || operator,
+        date: getTodayIsoDate(),
+        time: new Date().toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" }),
+        observation: observationValue,
+      });
+
+      const { data, error } = await supabase.rpc("resolve_e1_sku_divergence_atomic", {
+        p_correction_id: plan.correctionId,
+        p_module: plan.modulo,
+        p_sku: plan.sku,
+        p_physical_balance: plan.physicalBalance,
+        p_physical_count_confirmed: physicalCountConfirmed,
+        p_galpao: metadataForNewSlot?.galpao ?? "",
+        p_restricao: metadataForNewSlot?.restricao ?? "",
+        p_data_chacote: metadataForNewSlot?.dataChacote ?? "",
+        p_observation: observationValue.trim(),
+        p_expected_slots: plan.expectedModuleSlots,
+        p_expected_divergencias: mapDivergenciasForSupabase(plan.expectedOpenModuleDivergences),
+        p_target_divergence_ids: plan.targetDivergenceIds,
+      });
+
+      if (error || data?.success !== true) {
+        console.error("Correção individual E1 não confirmada:", { code: data?.code ?? error?.code, message: data?.message ?? error?.message });
+        alert(`A correção E1 não foi confirmada (${data?.code || error?.code || "SEM_CONFIRMACAO"}). ${data?.message || error?.message || "Nenhum dado foi alterado."} Atualize o módulo antes de tentar novamente.`);
+        return false;
+      }
+
+      const persistedSlot = data.slot_after ? data.slot_after as WarehouseSlot : null;
+      if ((plan.finalSlot && (!persistedSlot || persistedSlot.id !== plan.slotId || Number(persistedSlot.saldo) !== plan.physicalBalance)) ||
+          (!plan.finalSlot && persistedSlot)) {
+        alert("O Supabase confirmou a correção, mas retornou um estado final inesperado. Atualize o módulo antes de realizar qualquer nova operação.");
+        return false;
+      }
+      if (!data.history?.id || !Array.isArray(data.divergencias_after)) {
+        alert("O Supabase confirmou a correção, mas não retornou a auditoria completa. Atualize o módulo e o histórico antes de qualquer nova operação.");
+        return false;
+      }
+      const nextSlots = updateSlotsState(current => [
+        ...current.filter(slot => slot.id !== plan.slotId),
+        ...(persistedSlot ? [persistedSlot] : []),
+      ]);
+      await saveOfflineSnapshot("slots", nextSlots, offlineCacheScope, offlineCacheAuthorizationFingerprint);
+
+      const persistedDivergences = (Array.isArray(data.divergencias_after) ? data.divergencias_after : [])
+        .map(normalizeDivergenciaRow)
+        .filter((item: Divergencia | null): item is Divergencia => Boolean(item));
+      const changedIds = new Set(persistedDivergences.map(item => item.id));
+      const nextDivergencias = updateDivergenciasState(current => {
+        const byId = new globalThis.Map(current.map(item => [item.id, item]));
+        persistedDivergences.forEach(item => byId.set(item.id, item));
+        return Array.from(byId.values());
+      });
+      await saveOfflineSnapshot("divergencias", nextDivergencias, offlineCacheScope, offlineCacheAuthorizationFingerprint);
+
+      const persistedHistory = mapHistoryRowFromSupabase(data.history);
+      const nextHistory = [persistedHistory, ...history.filter(item => item.id !== persistedHistory.id)];
+      setHistory(nextHistory);
+      await saveOfflineSnapshot("history", nextHistory, offlineCacheScope, offlineCacheAuthorizationFingerprint);
+      setHistoryQueryRows(previous => {
+        if (!previous) return previous;
+        const inSelectedPeriod = persistedHistory.data >= histDateStart && persistedHistory.data <= histDateEnd;
+        return inSelectedPeriod
+          ? [persistedHistory, ...previous.filter(item => item.id !== persistedHistory.id)]
+          : previous.filter(item => item.id !== persistedHistory.id);
+      });
+
+      alert(`Correção física E1 concluída. SKU ${plan.sku}, módulo ${plan.modulo}: ${plan.saldoAnterior.toLocaleString("pt-BR")} → ${plan.physicalBalance.toLocaleString("pt-BR")} peças. ${changedIds.size} divergência(s) encerrada(s).`);
+      return true;
+    } catch (error) {
+      const message = error instanceof E1SkuCorrectionPlanError
+        ? error.message
+        : error instanceof Error ? error.message : "Falha ao preparar a correção E1.";
+      console.error("Correção individual E1 bloqueada:", error);
+      alert(`${message} Nenhum dado foi alterado.`);
+      return false;
+    }
+  };
+
+  const handleReclassifyAuxiliaryIdentity = async (
+    displayedSlot: WarehouseSlot,
+    targetGalpao: Galpao,
+    targetRestriction: Restricao,
+    observationValue: string,
+  ): Promise<boolean> => {
+    if (!currentUser) {
+      alert("Não foi possível identificar a sessão atual. Atualize o aplicativo e tente novamente.");
+      return false;
+    }
+    if (slotsRealtimeStatusRef.current !== "ready" || divergenciasRealtimeStatusRef.current !== "ready") {
+      alert("O estoque ou as divergências ainda não estão sincronizados. Atualize os dados antes de reclassificar a identidade.");
+      return false;
+    }
+    if (!navigator.onLine) {
+      alert("A reclassificação de identidade exige conexão com o Supabase. Nenhum dado foi alterado.");
+      return false;
+    }
+    for (const permission of ["map.metadata.edit", "stock.physical_correction", "divergences.resolve"] as const) {
+      if (!(await requestAppMutationPermission(permission, "reclassificar identidade de endereço"))) return false;
+    }
+
+    try {
+      const slotResponse = await guardedSupabaseRequest(`aux-identity.slot:${displayedSlot.id}`, () =>
+        supabase.from("slots").select("*").eq("id", displayedSlot.id).maybeSingle(),
+        "aux-identity.slot",
+      );
+      if (slotResponse.error || !slotResponse.data) throw new Error(slotResponse.error?.message || "O slot não foi encontrado no Supabase.");
+      const liveSlot = slotResponse.data as WarehouseSlot;
+      const identity = getAuxiliarySlotIdentity(liveSlot.id);
+      const mismatch = getSlotIdentityMismatch(liveSlot);
+      if (!identity || !mismatch || identity.referencia !== String(liveSlot.referencia || "").trim().toUpperCase() ||
+          identity.restricao === (liveSlot.restricao ?? "nenhuma")) {
+        throw new Error("O registro não apresenta uma divergência de restrição que possa ser reclassificada automaticamente. Atualize a tela e solicite análise.");
+      }
+      const reclassificationPlan = buildAuxiliaryIdentityReclassificationPlan({
+        slot: liveSlot,
+        targetGalpao,
+        targetRestricao: targetRestriction,
+      });
+
+      const divergenceResponse = await guardedSupabaseRequest(`aux-identity.divergencias:${liveSlot.id}`, () =>
+        supabase.from("divergencias").select("*")
+          .eq("slot_id", liveSlot.id)
+          .eq("estoque", liveSlot.estoque)
+          .eq("modulo", liveSlot.modulo)
+          .eq("posicao", liveSlot.posicao)
+          .eq("status", "Aberta")
+          .order("id", { ascending: true }),
+        "aux-identity.divergencias",
+      );
+      if (divergenceResponse.error || !Array.isArray(divergenceResponse.data)) {
+        throw new Error(divergenceResponse.error?.message || "Não foi possível confirmar todas as divergências vinculadas ao registro.");
+      }
+      const expectedDivergences = divergenceResponse.data
+        .map(normalizeDivergenciaRow)
+        .filter((item): item is Divergencia => Boolean(item));
+      assertAuxiliaryReclassificationDivergencesMatchSlot(expectedDivergences, liveSlot);
+      const correctionId = globalThis.crypto?.randomUUID?.();
+      if (!correctionId) throw new Error("O navegador não disponibilizou um identificador seguro para a reclassificação.");
+
+      const confirmation = window.confirm(
+        `RECLASSIFICAR IDENTIDADE DO ITEM\n\n` +
+        `Endereço: E${liveSlot.estoque} / M${liveSlot.modulo} / ${liveSlot.posicao}\n` +
+        `SKU: ${identity.referencia}\nSaldo: ${Number(liveSlot.saldo).toLocaleString("pt-BR")} peças\n\n` +
+        `ID atual: ${liveSlot.id}\nNovo ID: ${reclassificationPlan.newId}\n` +
+        `Galpão: ${liveSlot.galpao} → ${targetGalpao}\nRestrição: ${liveSlot.restricao} → ${targetRestriction}\n\n` +
+        "O saldo e o histórico anterior serão preservados. Uma nova linha de auditoria será criada. Confirma?"
+      );
+      if (!confirmation) return false;
+
+      const { data, error } = await supabase.rpc("reclassify_auxiliary_slot_identity_atomic", {
+        p_correction_id: correctionId,
+        p_expected_slot: liveSlot,
+        p_target_galpao: targetGalpao,
+        p_target_restricao: targetRestriction,
+        p_expected_divergencias: mapDivergenciasForSupabase(expectedDivergences),
+        p_observation: observationValue.trim(),
+      });
+      if (error || data?.success !== true) {
+        console.error("Reclassificação de identidade não confirmada:", { code: data?.code ?? error?.code, message: data?.message ?? error?.message });
+        alert(`A reclassificação não foi confirmada (${data?.code || error?.code || "SEM_CONFIRMACAO"}). ${data?.message || error?.message || "Nenhum dado foi alterado."}`);
+        return false;
+      }
+
+      const persistedSlot = data.slot_after as WarehouseSlot | null;
+      if (!persistedSlot || persistedSlot.id !== reclassificationPlan.newId ||
+          Number(persistedSlot.saldo) !== Number(liveSlot.saldo) || !data.history?.id || !Array.isArray(data.divergencias_after)) {
+        alert("O Supabase confirmou a reclassificação, mas não retornou o estado final esperado. Atualize o estoque e o histórico antes de qualquer nova operação.");
+        return false;
+      }
+      const nextSlots = updateSlotsState(current => [
+        ...current.filter(slot => slot.id !== liveSlot.id && slot.id !== persistedSlot.id),
+        persistedSlot,
+      ]);
+      await saveOfflineSnapshot("slots", nextSlots, offlineCacheScope, offlineCacheAuthorizationFingerprint);
+
+      const persistedDivergences = (Array.isArray(data.divergencias_after) ? data.divergencias_after : [])
+        .map(normalizeDivergenciaRow)
+        .filter((item: Divergencia | null): item is Divergencia => Boolean(item));
+      const nextDivergencias = updateDivergenciasState(current => {
+        const byId = new globalThis.Map(current.map(item => [item.id, item]));
+        persistedDivergences.forEach(item => byId.set(item.id, item));
+        return Array.from(byId.values());
+      });
+      await saveOfflineSnapshot("divergencias", nextDivergencias, offlineCacheScope, offlineCacheAuthorizationFingerprint);
+
+      const persistedHistory = mapHistoryRowFromSupabase(data.history);
+      const nextHistory = [persistedHistory, ...history.filter(item => item.id !== persistedHistory.id)];
+      setHistory(nextHistory);
+      await saveOfflineSnapshot("history", nextHistory, offlineCacheScope, offlineCacheAuthorizationFingerprint);
+      setHistoryQueryRows(previous => {
+        if (!previous) return previous;
+        const inSelectedPeriod = persistedHistory.data >= histDateStart && persistedHistory.data <= histDateEnd;
+        return inSelectedPeriod
+          ? [persistedHistory, ...previous.filter(item => item.id !== persistedHistory.id)]
+          : previous.filter(item => item.id !== persistedHistory.id);
+      });
+      alert(`Identidade reclassificada com sucesso. O saldo de ${Number(liveSlot.saldo).toLocaleString("pt-BR")} peças foi preservado.`);
+      return true;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Falha ao preparar a reclassificação.";
+      console.error("Reclassificação de identidade bloqueada:", error);
+      alert(`${message} Nenhum dado foi alterado.`);
+      return false;
+    }
+  };
+
   const occupiedPalletsE1 = useMemo(() => {
     const productsByReference = new globalThis.Map<string, Product>(
       productsList.map(product => [product.referencia, product])
@@ -3324,19 +3661,12 @@ const deleteProduct = async (
   const launchDate = getTodayIsoDate();
 
   // --- FILTERED VIEWS ---
-  // Product Search Coordinates (Pesquisa Produtos) Filters
-  const [searchRef, setSearchRef] = useState("");
-  const [searchDesc, setSearchDesc] = useState("");
-  const [filterEstoque, setFilterEstoque] = useState("");
-  const [filterGalpao, setFilterGalpao] = useState("");
-  const [filterRestricao, setFilterRestricao] = useState("");
-  const [searchObservacao, setSearchObservacao] = useState("");
-  const [searchModulo, setSearchModulo] = useState("");
-  const [searchPosicao, setSearchPosicao] = useState("");
+  // Desktop table criteria are managed exclusively by AdvancedTableToolbar.
   const [searchPage, setSearchPage] = useState(1);
 
   type SearchSortField =
     | "estoque"
+    | "galpao"
     | "modulo"
     | "posicao"
     | "referencia"
@@ -3360,12 +3690,6 @@ const deleteProduct = async (
   // Base Products Catalog Filters
   const [baseSearch, setBaseSearch] = useState("");
 
-  // History Log Filters
-  const [histSearchSku, setHistSearchSku] = useState("");
-  const [histFilterEstoque, setHistFilterEstoque] = useState("");
-  const [histFilterModulo, setHistFilterModulo] = useState("");
-  const [histFilterPosicao, setHistFilterPosicao] = useState("");
-
   // Histórico da tela: por padrão mostra somente hoje. Períodos maiores são
   // consultados sob demanda para não carregar o banco inteiro no navegador.
   const [histDateStart, setHistDateStart] = useState(getTodayIsoDate());
@@ -3378,6 +3702,24 @@ const deleteProduct = async (
     "dataLancamento" | "estoque" | "modulo" | "posicao" | "referencia" | "quantidade" | "tipo" | "hora"
   >("dataLancamento");
   const [historySortDirection, setHistorySortDirection] = useState<"asc" | "desc">("desc");
+
+  const tablePreferenceUserKey = authUserId || currentUser?.username || "anonymous";
+  const searchTablePreferences = useAdvancedTablePreferences(
+    "stock-search-desktop",
+    tablePreferenceUserKey,
+    STOCK_SEARCH_TABLE_COLUMNS,
+  );
+  const unitaryTablePreferences = useAdvancedTablePreferences(
+    "unitary-position-consultation-desktop",
+    tablePreferenceUserKey,
+    UNITARY_POSITION_TABLE_COLUMNS,
+  );
+  const movementTablePreferences = useAdvancedTablePreferences(
+    "movement-history-desktop",
+    tablePreferenceUserKey,
+    MOVEMENT_HISTORY_TABLE_COLUMNS,
+  );
+  const [unitaryTablePage, setUnitaryTablePage] = useState(1);
 
   useEffect(() => {
     sessionDataGenerationRef.current += 1;
@@ -3444,6 +3786,42 @@ const deleteProduct = async (
     setHistDateEnd(getTodayIsoDate());
     setHistoryQueryRows(null);
   };
+
+  const filterHistoryRows = (rows: readonly HistoricoMov[]): HistoricoMov[] =>
+    applyAdvancedTableFilters(
+      rows,
+      movementTablePreferences.filters,
+      MOVEMENT_HISTORY_TABLE_COLUMNS,
+      getMovementAdvancedTableValue,
+    );
+
+  const sortHistoryRows = (rows: readonly HistoricoMov[]): HistoricoMov[] =>
+    [...rows].sort((a, b) => {
+      const valueA = a[historySortField];
+      const valueB = b[historySortField];
+      let comparison = 0;
+
+      if (historySortField === "quantidade") {
+        comparison = Number(valueA || 0) - Number(valueB || 0);
+      } else if (historySortField === "estoque" || historySortField === "modulo") {
+        const numberA = Number(String(valueA ?? "").replace(/\D/g, ""));
+        const numberB = Number(String(valueB ?? "").replace(/\D/g, ""));
+        comparison = numberA - numberB;
+        if (!Number.isFinite(comparison) || comparison === 0) {
+          comparison = String(valueA ?? "").localeCompare(String(valueB ?? ""), "pt-BR", { numeric: true });
+        }
+      } else {
+        comparison = String(valueA ?? "").localeCompare(String(valueB ?? ""), "pt-BR", { numeric: true, sensitivity: "base" });
+      }
+
+      if (comparison === 0) {
+        comparison = String(b.data ?? "").localeCompare(String(a.data ?? "")) ||
+          String(b.hora ?? "").localeCompare(String(a.hora ?? "")) ||
+          String(b.id ?? "").localeCompare(String(a.id ?? ""));
+      }
+
+      return historySortDirection === "asc" ? comparison : -comparison;
+    });
 
   // New product register state helper
   const [newProdRef, setNewProdRef] = useState("");
@@ -5015,149 +5393,167 @@ if (refRaw) {
   );
 };
 
+  const getStockSearchFilterSummary = (): string => {
+    const appliedFilters = searchTablePreferences.filters.map(filter => {
+      const column = STOCK_SEARCH_TABLE_COLUMNS.find(item => item.key === filter.columnKey);
+      if (!column) return "";
+      const value = filter.operator === "isEmpty" || filter.operator === "isNotEmpty"
+        ? ""
+        : filter.operator === "between"
+          ? `${filter.value} a ${filter.valueTo ?? ""}`
+          : filter.value;
+      return `${column.label} ${getAdvancedTableOperatorLabel(filter.operator)}${value ? ` ${value}` : ""}`;
+    }).filter(Boolean);
+    if (somenteAcimaPaletizacao) appliedFilters.push("Somente acima da paletização");
+    return appliedFilters.length ? appliedFilters.join(" | ") : "Nenhum filtro (todos os registros)";
+  };
+
+  const getStockSearchExportSnapshot = () => {
+    // Freeze the rows, visible columns and filter summary from the same render
+    // before the asynchronous permission check. Both formats use this snapshot.
+    const options = {
+      visibleColumnKeys: [...searchTablePreferences.visibleColumns],
+      showStockDetails: showStockDetailsInSearch,
+      showSlotMetadata: showSlotMetadataInSearch,
+    };
+    return {
+      rows: filteredSlots.slice(),
+      options,
+      columns: getStockSearchExportColumns(options),
+      filtersSummary: getStockSearchFilterSummary(),
+    };
+  };
+
   const handleExportarEnderecamento = async () => {
-    if (!(await requestReportExportPermission(["stock.search"]))) return;
-    if (filteredSlots.length === 0) {
+    const snapshot = getStockSearchExportSnapshot();
+    if (snapshot.rows.length === 0) {
       alert("Nenhum endereço corresponde aos filtros atuais.");
       return;
     }
+    if (snapshot.columns.length === 0) {
+      alert("Nenhuma coluna visível está disponível para exportação.");
+      return;
+    }
+    if (!(await requestReportExportPermission(["stock.search"]))) return;
 
-    const data = filteredSlots.map(createStockSearchSpreadsheetRow);
-
-    const worksheet = XLSX.utils.json_to_sheet(data);
+    const data = snapshot.rows.map(slot => createStockSearchSpreadsheetRow(slot, snapshot.options));
     const workbook = XLSX.utils.book_new();
+    const worksheet = XLSX.utils.json_to_sheet(data);
+    worksheet["!cols"] = getStockSearchSpreadsheetColumnWidths(snapshot.options);
+    XLSX.utils.book_append_sheet(workbook, worksheet, "Endereçamento");
 
-    XLSX.utils.book_append_sheet(
-      workbook,
-      worksheet,
-      "Endereçamento"
-    );
-
-    XLSX.writeFile(
-      workbook,
-      `enderecamento_porto_brasil_${getTodayIsoDate()}.xlsx`
-    );
+    const totalExportedPieces = snapshot.rows.reduce((total, slot) => total + Number(slot.saldo || 0), 0);
+    const summary = XLSX.utils.aoa_to_sheet([
+      ["Relatório de Endereçamento"],
+      ["Gerado em", new Date().toLocaleString("pt-BR")],
+      ["Registros exportados", snapshot.rows.length],
+      ["Saldo total exportado (peças)", totalExportedPieces],
+      ["Filtros aplicados", snapshot.filtersSummary],
+      ["Colunas exportadas", snapshot.columns.map(column => column.label).join(" | ")],
+      ["Origem", "Captura única dos registros filtrados e ordenados exibidos na Pesquisa de Estoque."],
+    ]);
+    summary["!cols"] = [{ wch: 30 }, { wch: 120 }];
+    XLSX.utils.book_append_sheet(workbook, summary, "Resumo");
+    XLSX.writeFile(workbook, `enderecamento_porto_brasil_${getTodayIsoDate()}.xlsx`);
   };
 
-    const handleExportarEnderecamentoPDF = async () => {
-      if (!(await requestReportExportPermission(["stock.search"]))) return;
-      if (filteredSlots.length === 0) {
-        alert("Nenhum endereço corresponde aos filtros atuais.");
-        return;
-      }
+  const handleExportarEnderecamentoPDF = async () => {
+    const snapshot = getStockSearchExportSnapshot();
+    if (snapshot.rows.length === 0) {
+      alert("Nenhum endereço corresponde aos filtros atuais.");
+      return;
+    }
+    if (snapshot.columns.length === 0) {
+      alert("Nenhuma coluna visível está disponível para exportação.");
+      return;
+    }
+    if (!(await requestReportExportPermission(["stock.search"]))) return;
 
-      const doc = new jsPDF({ orientation: "landscape" });
-      const pageWidth = doc.internal.pageSize.getWidth();
-      const pageHeight = doc.internal.pageSize.getHeight();
-      const generatedAt = new Date().toLocaleString("pt-BR");
-      const activeFilters = [
-        filterEstoque ? `Estoque ${filterEstoque.replace(/^E/i, "")}` : "",
-        filterGalpao ? `Galpão ${filterGalpao}` : "",
-        searchRef.trim() ? `SKU ${searchRef.trim()}` : "",
-        searchDesc.trim() ? `Descrição: ${searchDesc.trim()}` : "",
-        searchModulo.trim() ? `Módulo ${searchModulo.trim()}` : "",
-        searchPosicao.trim() ? `Posição ${searchPosicao.trim()}` : "",
-        filterRestricao.trim() ? `Restrição ${filterRestricao.trim()}` : "",
-        searchObservacao.trim() ? `Observação: ${searchObservacao.trim()}` : "",
-        somenteAcimaPaletizacao ? "Somente acima da paletização" : "",
-      ].filter(Boolean);
-      const filtersSummary = `Filtros: ${activeFilters.length ? activeFilters.join(" | ") : "nenhum (todos os registros correspondentes)"}`;
+    const doc = new jsPDF({ orientation: "landscape" });
+    const pageWidth = doc.internal.pageSize.getWidth();
+    const pageHeight = doc.internal.pageSize.getHeight();
+    const generatedAt = new Date().toLocaleString("pt-BR");
+    const totalExportedPieces = snapshot.rows.reduce((total, slot) => total + Number(slot.saldo || 0), 0);
+    const filtersText = `Filtros: ${snapshot.filtersSummary}`;
+    const columnsText = `Colunas: ${snapshot.columns.map(column => column.label).join(" | ")}`;
+    const filterLines = doc.splitTextToSize(filtersText, pageWidth - 28);
+    const columnLines = doc.splitTextToSize(columnsText, pageWidth - 28);
+    const tableStartY = Math.max(62, 52 + filterLines.length * 3.5 + columnLines.length * 3.5 + 4);
 
-      const drawHeader = () => {
-        doc.setFillColor(15, 23, 42);
-        doc.rect(0, 0, pageWidth, 30, "F");
-        doc.setFillColor(37, 99, 235);
-        doc.rect(0, 30, pageWidth, 2, "F");
-        doc.setTextColor(255, 255, 255);
-        doc.setFont("helvetica", "bold");
-        doc.setFontSize(8);
-        doc.text("PORTO BRASIL CERÂMICA  |  GESTÃO DE ARMAZENAGEM", 14, 9);
-        doc.setFontSize(18);
-        doc.text("Relatório de Endereçamento", 14, 19);
-        doc.setFont("helvetica", "normal");
-        doc.setFontSize(8);
-        doc.text(
-          "POSIÇÕES E SALDOS FÍSICOS",
-          14,
-          25
-        );
-        doc.setFont("helvetica", "bold");
-        doc.setFontSize(8);
-        doc.text("RELATÓRIO OPERACIONAL", pageWidth - 14, 10, { align: "right" });
-        doc.setFont("helvetica", "normal");
-        doc.setFontSize(7.5);
-        doc.text(`Gerado em ${generatedAt}`, pageWidth - 14, 17, { align: "right" });
-        doc.setTextColor(30, 41, 59);
-        doc.setFillColor(241, 245, 249);
-        doc.roundedRect(14, 35, pageWidth - 28, 12, 1.5, 1.5, "F");
-        doc.setFont("helvetica", "bold");
-        doc.setFontSize(9);
-        doc.text(`Registros: ${filteredSlots.length.toLocaleString("pt-BR")}`, 18, 42.5);
-        doc.text(`Saldo físico total: ${filteredSlotsTotalSaldo.toLocaleString("pt-BR")} peças`, 78, 42.5);
-        doc.setFont("helvetica", "normal");
-        doc.setFontSize(7);
-        const filterLines = doc.splitTextToSize(filtersSummary, pageWidth - 28);
-        doc.text(filterLines, 14, 52);
-        doc.setDrawColor(226, 232, 240);
-        doc.line(14, 56, pageWidth - 14, 56);
-        doc.setFont("helvetica", "normal");
-      };
-
-      autoTable(doc, {
-        startY: 60,
-        margin: { top: 60, bottom: 14, left: 14, right: 14 },
-        didDrawPage: () => {
-          drawHeader();
-          doc.setDrawColor(203, 213, 225);
-          doc.line(14, pageHeight - 10, pageWidth - 14, pageHeight - 10);
-          doc.setTextColor(100, 116, 139);
-          doc.setFontSize(7);
-          doc.text("Documento gerado pelo sistema de endereçamento • Conferir filtros e data de emissão", 14, pageHeight - 5);
-          doc.text(`Página ${doc.getNumberOfPages()}`, pageWidth - 14, pageHeight - 5, { align: "right" });
-        },
-        didParseCell: (data) => {
-          if (data.section !== "body") return;
-
-          const slot = filteredSlots[data.row.index];
-          if (!slot) return;
-
-          const produto = productsList.find(
-            p => p.referencia === slot.referencia
-          );
-
-          const acimaPaletizacao =
-            produto?.paletizacao &&
-            slot.saldo > produto.paletizacao;
-
-          if (acimaPaletizacao) {
-            data.cell.styles.fillColor = [219, 234, 254];
-          }
-        },
-
-        head: [getStockSearchPdfHeaders()],
-
-        body: filteredSlots.map(createStockSearchPdfRow),
-
-        styles: {
-          fontSize: 6.5,
-          cellPadding: 1.7
-        },
-
-        headStyles: {
-          fillColor: [37, 99, 235],
-          fontStyle: "bold"
-        },
-
-        columnStyles: { 4: { cellWidth: 55 }, 11: { cellWidth: 55 } }
-      });
-
-      doc.save(
-        `Enderecamento_${getTodayIsoDate()}.pdf`
-      );
+    const drawHeader = () => {
+      doc.setFillColor(15, 23, 42);
+      doc.rect(0, 0, pageWidth, 30, "F");
+      doc.setFillColor(37, 99, 235);
+      doc.rect(0, 30, pageWidth, 2, "F");
+      doc.setTextColor(255, 255, 255);
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(8);
+      doc.text("PORTO BRASIL CERÂMICA  |  GESTÃO DE ARMAZENAGEM", 14, 9);
+      doc.setFontSize(18);
+      doc.text("Relatório de Endereçamento", 14, 19);
+      doc.setFont("helvetica", "normal");
+      doc.setFontSize(8);
+      doc.text("POSIÇÕES E SALDOS FÍSICOS", 14, 25);
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(8);
+      doc.text("RELATÓRIO OPERACIONAL", pageWidth - 14, 10, { align: "right" });
+      doc.setFont("helvetica", "normal");
+      doc.setFontSize(7.5);
+      doc.text(`Gerado em ${generatedAt}`, pageWidth - 14, 17, { align: "right" });
+      doc.setTextColor(30, 41, 59);
+      doc.setFillColor(241, 245, 249);
+      doc.roundedRect(14, 35, pageWidth - 28, 12, 1.5, 1.5, "F");
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(9);
+      doc.text(`Registros exportados: ${snapshot.rows.length.toLocaleString("pt-BR")}`, 18, 42.5);
+      doc.text(`Saldo total: ${totalExportedPieces.toLocaleString("pt-BR")} peças`, 95, 42.5);
+      doc.setFont("helvetica", "normal");
+      doc.setFontSize(6.8);
+      doc.text(filterLines, 14, 52);
+      doc.text(columnLines, 14, 52 + filterLines.length * 3.5);
+      doc.setDrawColor(226, 232, 240);
+      doc.line(14, tableStartY - 4, pageWidth - 14, tableStartY - 4);
+      doc.setFont("helvetica", "normal");
     };
 
-  const handleExportarHistorico = async () => {
-    if (!(await requestReportExportPermission(["history.view"]))) return;
+    const columnStyles = Object.fromEntries(snapshot.columns.flatMap((column, index) => {
+      if (column.key === "descricao" || column.key === "observacao") return [[index, { cellWidth: 55 }]];
+      if (column.key === "ultimaMov") return [[index, { cellWidth: 25 }]];
+      return [];
+    }));
+
+    autoTable(doc, {
+      startY: tableStartY,
+      margin: { top: tableStartY, bottom: 14, left: 14, right: 14 },
+      didDrawPage: () => {
+        drawHeader();
+        doc.setDrawColor(203, 213, 225);
+        doc.line(14, pageHeight - 10, pageWidth - 14, pageHeight - 10);
+        doc.setTextColor(100, 116, 139);
+        doc.setFontSize(7);
+        doc.text("Documento gerado pelo sistema de endereçamento • Conferir filtros e data de emissão", 14, pageHeight - 5);
+        doc.text(`Página ${doc.getNumberOfPages()}`, pageWidth - 14, pageHeight - 5, { align: "right" });
+      },
+      didParseCell: data => {
+        if (data.section !== "body") return;
+        const slot = snapshot.rows[data.row.index];
+        if (!slot) return;
+        const product = productsByReference.get(slot.referencia);
+        if (product?.paletizacao && slot.saldo > product.paletizacao) {
+          data.cell.styles.fillColor = [219, 234, 254];
+        }
+      },
+      head: [getStockSearchPdfHeaders(snapshot.options)],
+      body: snapshot.rows.map(slot => createStockSearchPdfRow(slot, snapshot.options)),
+      styles: { fontSize: 6.5, cellPadding: 1.7 },
+      headStyles: { fillColor: [37, 99, 235], fontStyle: "bold" },
+      columnStyles,
+    });
+
+    doc.save(`Enderecamento_${getTodayIsoDate()}.pdf`);
+  };
+
+  const exportHistoryFile = async (format: "xlsx" | "pdf") => {
     if (!historyExportAll && (!histDateStart || !histDateEnd || histDateStart > histDateEnd)) {
       alert("Selecione um período válido para exportação.");
       return;
@@ -5171,7 +5567,7 @@ if (refRaw) {
           ? {}
           : {
               startDate: histDateStart,
-              endDate: histDateEnd
+              endDate: histDateEnd,
             },
         offlineCacheScope,
         offlineCacheAuthorizationFingerprint,
@@ -5182,6 +5578,19 @@ if (refRaw) {
         return;
       }
 
+      // Exportação e tabela usam o mesmo filtro e a mesma ordenação; a consulta
+      // direta ao Supabase apenas garante que todo o período selecionado esteja disponível.
+      const filteredExportData = sortHistoryRows(filterHistoryRows(exportData));
+      if (filteredExportData.length === 0) {
+        alert("Nenhuma movimentação corresponde aos filtros selecionados.");
+        return;
+      }
+
+      if (format === "pdf" && filteredExportData.length > 5000) {
+        alert("O PDF foi limitado a 5.000 movimentações para evitar um arquivo excessivamente pesado. Use o Excel para exportar todos os registros filtrados.");
+        return;
+      }
+
       const headers = [
         "ID_Movimento",
         "Data_Lancamento_Sistema",
@@ -5189,6 +5598,7 @@ if (refRaw) {
         "Data_Operacional",
         "Hora_Operacional",
         "Estoque",
+        "Galpao",
         "Modulo_Rua",
         "Posicao",
         "Referencia_SKU",
@@ -5196,60 +5606,126 @@ if (refRaw) {
         "Tipo_Movimento",
         "Data_Chacote",
         "Responsavel_Operacional",
-        "Galpao",
-        "Observacao"
+        "Observacao",
+        "Restricao",
+        "Natureza_Transacao",
+        "Saldo_Anterior_Pecas",
+        "Saldo_Final_Pecas",
       ];
 
-      const rows = exportData.map(h => [
-        h.id,
-        h.dataLancamento,
-        h.quemLancou,
-        h.data,
-        h.hora,
-        `E${h.estoque}`,
-        h.modulo,
-        h.posicao || "Corredor",
-        h.referencia,
-        String(h.quantidade),
-        h.tipo,
-        h.dataChacote || "",
-        h.responsavel,
-        h.galpao || "3",
-        h.observacao || ""
+      const rows = filteredExportData.map(movement => [
+        movement.id,
+        movement.dataLancamento,
+        movement.quemLancou,
+        movement.data,
+        movement.hora,
+        `E${String(movement.estoque || "").replace(/^E/i, "")}`,
+        movement.galpao || "3",
+        String(movement.modulo || "").replace(/^[RM]/i, ""),
+        movement.posicao || "Corredor",
+        movement.referencia,
+        Number(movement.quantidade || 0),
+        movement.tipo,
+        movement.dataChacote || "",
+        movement.responsavel || "",
+        movement.observacao || "",
+        movement.restricao || "nenhuma",
+        movement.naturezaTransacao || "",
+        movement.saldoAnterior ?? "",
+        movement.saldoFinal ?? "",
       ]);
 
-      const csvContent = [
-        headers.join(";"),
-        ...rows.map(row =>
-          row.map(val => {
-            const cleanVal = val === null || val === undefined
-              ? ""
-              : String(val).replace(/"/g, '""');
-            return `"${cleanVal}"`;
-          }).join(";")
-        )
-      ].join("\n");
+      const dateScope = historyExportAll
+        ? `completo_${getTodayIsoDate()}`
+        : `${histDateStart}_a_${histDateEnd}`;
 
-      const blob = new Blob(["\uFEFF" + csvContent], {
-        type: "text/csv;charset=utf-8;"
+      if (format === "xlsx") {
+        const workbook = XLSX.utils.book_new();
+        const details = XLSX.utils.aoa_to_sheet([headers, ...rows]);
+        details["!cols"] = [
+          { wch: 24 }, { wch: 22 }, { wch: 22 }, { wch: 16 }, { wch: 12 },
+          { wch: 10 }, { wch: 10 }, { wch: 14 }, { wch: 12 }, { wch: 18 },
+          { wch: 18 }, { wch: 14 }, { wch: 16 }, { wch: 24 }, { wch: 38 },
+          { wch: 16 }, { wch: 22 }, { wch: 20 }, { wch: 20 },
+        ];
+        XLSX.utils.book_append_sheet(workbook, details, "Movimentações");
+        const appliedFilterSummary = movementTablePreferences.filters.map(filter => {
+          const column = MOVEMENT_HISTORY_TABLE_COLUMNS.find(item => item.key === filter.columnKey);
+          if (!column) return "";
+          const value = filter.operator === "isEmpty" || filter.operator === "isNotEmpty"
+            ? ""
+            : filter.operator === "between"
+              ? `${filter.value} a ${filter.valueTo ?? ""}`
+              : filter.value;
+          return `${column.label} ${getAdvancedTableOperatorLabel(filter.operator)}${value ? ` ${value}` : ""}`;
+        }).filter(Boolean);
+        const summary = XLSX.utils.aoa_to_sheet([
+          ["Relatório de Movimentações"],
+          ["Período", historyExportAll ? "Todo o histórico" : `${histDateStart} a ${histDateEnd}`],
+          ["Registros exportados", filteredExportData.length],
+          ["Filtros aplicados", appliedFilterSummary.join(" | ") || "Nenhum"],
+          ["Origem", "Mesmo conjunto filtrado e ordenado exibido na consulta de Movimentações."],
+        ]);
+        summary["!cols"] = [{ wch: 30 }, { wch: 100 }];
+        XLSX.utils.book_append_sheet(workbook, summary, "Resumo");
+        XLSX.writeFile(workbook, `historico_movimentacoes_${dateScope}.xlsx`);
+        return;
+      }
+
+      const document = new jsPDF({ orientation: "landscape", format: "a3" });
+      const pageWidth = document.internal.pageSize.getWidth();
+      document.setFont("helvetica", "bold");
+      document.setFontSize(13);
+      document.text("Histórico de Movimentações - Porto Brasil Cerâmica", 10, 12);
+      document.setFont("helvetica", "normal");
+      document.setFontSize(8);
+      const appliedFilterSummary = movementTablePreferences.filters.map(filter => {
+        const column = MOVEMENT_HISTORY_TABLE_COLUMNS.find(item => item.key === filter.columnKey);
+        if (!column) return "";
+        const value = filter.operator === "isEmpty" || filter.operator === "isNotEmpty"
+          ? ""
+          : filter.operator === "between"
+            ? `${filter.value} a ${filter.valueTo ?? ""}`
+            : filter.value;
+        return `${column.label} ${getAdvancedTableOperatorLabel(filter.operator)}${value ? ` ${value}` : ""}`;
+      }).filter(Boolean);
+      document.text(`Período: ${historyExportAll ? "Todo o histórico" : `${histDateStart} a ${histDateEnd}`} | Registros filtrados: ${filteredExportData.length.toLocaleString("pt-BR")}`, 10, 18);
+      if (appliedFilterSummary.length) {
+        const filterLines = document.splitTextToSize(`Filtros: ${appliedFilterSummary.join(" | ")}`, pageWidth - 20);
+        document.text(filterLines, 10, 23);
+      }
+      autoTable(document, {
+        startY: appliedFilterSummary.length ? 29 : 23,
+        head: [headers],
+        body: rows.map(row => row.map(value => value === null || value === undefined ? "" : String(value))),
+        margin: { left: 7, right: 7, top: appliedFilterSummary.length ? 29 : 23, bottom: 12 },
+        styles: { font: "helvetica", fontSize: 5.5, cellPadding: 1.1, overflow: "linebreak" },
+        headStyles: { fillColor: [30, 41, 59], textColor: [255, 255, 255], fontStyle: "bold", fontSize: 5.3 },
+        alternateRowStyles: { fillColor: [248, 250, 252] },
+        horizontalPageBreak: true,
+        horizontalPageBreakRepeat: [0, 1, 5, 9],
+        didDrawPage: () => {
+          document.setFont("helvetica", "normal");
+          document.setFontSize(6);
+          document.text(`Página ${document.getNumberOfPages()}`, pageWidth - 10, document.internal.pageSize.getHeight() - 5, { align: "right" });
+        },
       });
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = historyExportAll
-        ? `historico_movimentacoes_completo_${getTodayIsoDate()}.csv`
-        : `historico_movimentacoes_${histDateStart}_a_${histDateEnd}.csv`;
-
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      URL.revokeObjectURL(url);
+      document.save(`historico_movimentacoes_${dateScope}.pdf`);
     } catch (error) {
       console.error("Erro ao exportar histórico:", error);
       alert("Não foi possível exportar o histórico. Verifique a conexão com o Supabase.");
     } finally {
       setHistoryExportLoading(false);
     }
+  };
+
+  const handleExportarHistorico = async () => {
+    if (!(await requestReportExportPermission(["history.view"]))) return;
+    return exportHistoryFile("xlsx");
+  };
+  const handleExportarHistoricoPDF = async () => {
+    if (!(await requestReportExportPermission(["history.view"]))) return;
+    return exportHistoryFile("pdf");
   };
 
   // A correção de divergências é centralizada em DivergenciasPanel e no fluxo transacional acima.
@@ -5277,16 +5753,9 @@ if (refRaw) {
   };
 
   const handleClearSlotsFilter = () => {
-    setSearchRef("");
-    setSearchDesc("");
-    setFilterEstoque("");
-    setFilterGalpao("");
-    setFilterRestricao("");
-    setSearchObservacao("");
-    setSearchModulo("");
-    setSearchPosicao("");
     setSearchSorts([]);
     setSomenteAcimaPaletizacao(false);
+    searchTablePreferences.resetFilters();
     setSearchPage(1);
   };
 
@@ -5296,27 +5765,8 @@ if (refRaw) {
     [productsList]
   );
 
-  const toggleSearchSort = (field: SearchSortField) => {
-    setSearchSorts(current => {
-      const existingIndex = current.findIndex(rule => rule.field === field);
-
-      if (existingIndex === -1) {
-        return [...current, { field, direction: "asc" }];
-      }
-
-      const existing = current[existingIndex];
-
-      if (existing.direction === "asc") {
-        return current.map((rule, index) =>
-          index === existingIndex
-            ? { ...rule, direction: "desc" as const }
-            : rule
-        );
-      }
-
-      return current.filter((_, index) => index !== existingIndex);
-    });
-
+  const toggleSearchSort = (field: SearchSortField, additive = false) => {
+    setSearchSorts(current => toggleSearchSortRules(current, field, additive));
     setSearchPage(1);
   };
 
@@ -5327,6 +5777,8 @@ if (refRaw) {
     switch (field) {
       case "estoque":
         return Number(String(slot.estoque).replace(/\D/g, "")) || 0;
+      case "galpao":
+        return Number(String(slot.galpao || "3").replace(/\D/g, "")) || 0;
       case "modulo":
         return Number(String(slot.modulo).replace(/^[RM]/i, "")) || 0;
       case "posicao":
@@ -5369,10 +5821,10 @@ if (refRaw) {
   ): number => {
     if (a === null && b === null) return 0;
 
-    // Para a ordenação operacional, valores sem data ficam primeiro na ordem
-    // ascendente. Isso é especialmente importante para Data Chacote.
-    if (a === null) return direction === "asc" ? -1 : 1;
-    if (b === null) return direction === "asc" ? 1 : -1;
+    // Datas ausentes/inválidas permanecem agrupadas no início em ambas as direções.
+    // Assim, o sentido da ordenação altera apenas a sequência das datas válidas.
+    if (a === null) return -1;
+    if (b === null) return 1;
 
     let result = 0;
 
@@ -5412,30 +5864,13 @@ if (refRaw) {
   };
 
   const filteredSlots = useMemo(() => {
-    const normalizedSearchRef = searchRef.trim().toLowerCase();
-    const normalizedSearchDesc = searchDesc.trim().toLowerCase();
-    const normFilterEst = filterEstoque ? filterEstoque.replace("E", "") : "";
-    const normalizedFilterGalpao = filterGalpao.trim();
-    const normalizedFilterRestricao = filterRestricao.trim().toLowerCase();
-    const normalizedSearchObservacao = searchObservacao.trim().toLowerCase();
-    const addressQuery = searchModulo.trim().replace(/\s+/g, "").toUpperCase();
-    const addressMatch = addressQuery.match(/^E([123])M(\d+)([A-Z]\d+)?$/) ||
-      addressQuery.match(/^M(\d+)([A-Z]\d+)?$/);
     const normalizeSlotModule = (value: unknown): string => {
-      const raw = String(value ?? "").trim().toUpperCase().replace(/^[RM]/i, "");
+      const raw = String(value ?? "").trim().toUpperCase().replace(/^(?:RM|[RM])/i, "");
       return /^\d+$/.test(raw) ? String(Number(raw)) : raw;
     };
 
-    const rawSearchModule = searchModulo.replace(/^[RM]/i, "");
-    const normalizedSearchModulo = /^\d+$/.test(rawSearchModule)
-      ? String(Number(rawSearchModule))
-      : rawSearchModule;
-    const normalizedSearchPosicao = searchPosicao.replace(/^[RMG]/i, "").toUpperCase();
-    const normalizedSearchPosicaoText = searchPosicao.trim().toLowerCase();
-
     // Vagas físicas E2/E3 são exibidas uma única vez. Linhas auxiliares ::ITEM::
-    // vazias continuam no banco para preservar histórico e reutilização, mas não
-    // representam uma segunda vaga física. E1 contém linhas lógicas por SKU.
+    // vazias permanecem no banco, mas não representam uma segunda vaga física.
     const occupiedPhysicalAddressKeys = new Set<string>(
       slots
         .filter(slot => {
@@ -5452,13 +5887,13 @@ if (refRaw) {
 
     const shouldDisplaySlot = (slot: WarehouseSlot): boolean => {
       const stock = String(slot.estoque ?? "").trim().toUpperCase().replace(/^E/i, "");
-      const rawModule = String(slot.modulo ?? "").trim().toUpperCase().replace(/^[RM]/i, "");
+      const rawModule = String(slot.modulo ?? "").trim().toUpperCase().replace(/^(?:RM|[RM])/i, "");
       const module = normalizeSlotModule(slot.modulo);
       const reference = String(slot.referencia ?? "").trim();
       const occupied = Number(slot.saldo) > 0 && reference !== "";
 
       // A configuração oficial não possui módulos numéricos com zero à esquerda.
-      // As vagas legadas vazias são ocultadas; qualquer saldo positivo anômalo continua visível.
+      // Qualquer saldo positivo anômalo continua visível para não ocultar estoque.
       if (!/^\d+$/.test(module)) return false;
       if (stock === "1") return occupied || (rawModule !== module && Number(slot.saldo) > 0);
       if (stock !== "2" && stock !== "3") return false;
@@ -5474,80 +5909,22 @@ if (refRaw) {
       return !occupiedPhysicalAddressKeys.has(`${stock}-${module}-${position}`);
     };
 
-    const filtered = slots.filter(s => {
-      if (!shouldDisplaySlot(s)) return false;
+    const baseFiltered = slots.filter(slot => {
+      if (!shouldDisplaySlot(slot)) return false;
+      if (!somenteAcimaPaletizacao) return true;
 
-      const matchesRef = normalizedSearchRef
-        ? s.referencia.toLowerCase() === normalizedSearchRef
-        : true;
-
-      const matchesDesc = normalizedSearchDesc
-        ? s.descricao.toLowerCase().includes(normalizedSearchDesc)
-        : true;
-
-      const matchesEstoque = normFilterEst
-        ? s.estoque.replace("E", "") === normFilterEst
-        : true;
-
-      const matchesGalpao = normalizedFilterGalpao
-        ? String(s.galpao || "3") === normalizedFilterGalpao
-        : true;
-
-      const matchesRestricao = normalizedFilterRestricao
-        ? String(s.restricao || "nenhuma").trim().toLowerCase() === normalizedFilterRestricao
-        : true;
-
-      const matchesObservacao = normalizedSearchObservacao
-        ? String(s.observacao || "").toLowerCase().includes(normalizedSearchObservacao)
-        : true;
-
-      const matchesAddress = addressMatch
-        ? addressQuery.startsWith("E")
-          ? s.estoque === addressMatch[1] &&
-            normalizeSlotModule(s.modulo) === normalizeSlotModule(addressMatch[2]) &&
-            (!addressMatch[3] ||
-              s.posicao.trim().toUpperCase() === addressMatch[3])
-          : normalizeSlotModule(s.modulo) === normalizeSlotModule(addressMatch[1]) &&
-            (!addressMatch[2] ||
-              s.posicao.trim().toUpperCase() === addressMatch[2])
-        : true;
-
-      const matchesModulo = !addressMatch && normalizedSearchModulo
-        ? s.modulo.replace(/^[RM]/i, "").includes(normalizedSearchModulo)
-        : true;
-
-      const matchesPosicao = normalizedSearchPosicao
-        ? (
-            s.posicao.replace(/^[RMG]/i, "").toUpperCase().includes(normalizedSearchPosicao) ||
-            (normalizedSearchPosicaoText === "corredor" && s.posicao === "") ||
-            (s.posicao === "" && "corredor".includes(normalizedSearchPosicaoText))
-          )
-        : true;
-
-      if (somenteAcimaPaletizacao) {
-        const produto = productsByReference.get(s.referencia);
-
-        if (!produto?.paletizacao || s.saldo <= produto.paletizacao) {
-          return false;
-        }
-      }
-
-      return (
-        matchesRef &&
-        matchesDesc &&
-        matchesEstoque &&
-        matchesGalpao &&
-        matchesRestricao &&
-        matchesObservacao &&
-        matchesAddress &&
-        matchesModulo &&
-        matchesPosicao
-      );
+      const product = productsByReference.get(slot.referencia);
+      return Boolean(product?.paletizacao && slot.saldo > product.paletizacao);
     });
 
-    if (searchSorts.length === 0) {
-      return filtered;
-    }
+    const filtered = applyAdvancedTableFilters(
+      baseFiltered,
+      searchTablePreferences.filters,
+      STOCK_SEARCH_TABLE_COLUMNS,
+      getSlotAdvancedTableValue,
+    );
+
+    if (searchSorts.length === 0) return filtered;
 
     return filtered
       .map((slot, index) => ({ slot, index }))
@@ -5557,29 +5934,36 @@ if (refRaw) {
             getSearchSortValue(a.slot, rule.field),
             getSearchSortValue(b.slot, rule.field),
             rule.direction,
-            rule.field
+            rule.field,
           );
-
           if (comparison !== 0) return comparison;
         }
-
         return a.index - b.index;
       })
       .map(item => item.slot);
   }, [
     slots,
     productsByReference,
-    searchRef,
-    searchDesc,
-    filterEstoque,
-    filterGalpao,
-    filterRestricao,
-    searchObservacao,
-    searchModulo,
-    searchPosicao,
     searchSorts,
-    somenteAcimaPaletizacao
+    somenteAcimaPaletizacao,
+    searchTablePreferences.filters,
   ]);
+
+  const filteredUnitarySlots = useMemo(
+    () => applyAdvancedTableFilters(
+      slots,
+      unitaryTablePreferences.filters,
+      UNITARY_POSITION_TABLE_COLUMNS,
+      getSlotAdvancedTableValue,
+    ),
+    [slots, unitaryTablePreferences.filters],
+  );
+  const totalUnitaryPages = Math.max(1, Math.ceil(filteredUnitarySlots.length / UNITARY_POSITION_PAGE_SIZE));
+  const effectiveUnitaryPage = Math.min(unitaryTablePage, totalUnitaryPages);
+  const paginatedUnitarySlots = useMemo(() => {
+    const start = (effectiveUnitaryPage - 1) * UNITARY_POSITION_PAGE_SIZE;
+    return filteredUnitarySlots.slice(start, start + UNITARY_POSITION_PAGE_SIZE);
+  }, [filteredUnitarySlots, effectiveUnitaryPage]);
 
   const filteredSlotsTotalSaldo = useMemo(
     () => filteredSlots.reduce((acc, s) => acc + s.saldo, 0),
@@ -8376,7 +8760,10 @@ if (refRaw) {
         showStockDetailsInSearch={showStockDetailsInSearch}
         showSlotMetadataInSearch={showSlotMetadataInSearch}
         canResolveDivergences={permissionEnforcementEnabled
-          ? canUseAppPermissionForUi("divergences.view") && canUseAppPermissionForUi("divergences.resolve")
+          ? canUseAppPermissionForUi("divergences.view") && canUseAppPermissionForUi("divergences.resolve") && canUseAppPermissionForUi("stock.physical_correction")
+          : canExecuteOperations(currentUser.role)}
+        canReclassifyIdentity={permissionEnforcementEnabled
+          ? canUseAppPermissionForUi("divergences.view") && canUseAppPermissionForUi("divergences.resolve") && canUseAppPermissionForUi("stock.physical_correction") && canUseAppPermissionForUi("map.metadata.edit")
           : canExecuteOperations(currentUser.role)}
         canViewStock={canAccessTab("endereçamento")}
         canViewLaunch={canAccessTab("lançamento")}
@@ -8393,6 +8780,8 @@ if (refRaw) {
         onUnitaryLaunch={handleUnitaryLaunch}
         onTransferPosition={handleTransferPosition}
         onResolveDivergencia={handleMobileResolveDivergencia}
+        onResolveE1SkuDivergencia={handleResolveE1SkuDivergencia}
+        onReclassifyAuxiliaryIdentity={handleReclassifyAuxiliaryIdentity}
         chatMessages={chatMessages}
         chatInput={chatInput}
         onChatInputChange={setChatInput}
@@ -8855,145 +9244,56 @@ const pct = total > 0 ? (occupied / total) * 100 : 0;
           {activeTab === "endereçamento" && canAccessTab("endereçamento") && (
             <div className="space-y-6">
               
-              {/* Filter coordinates */}
-              <div className="bg-white border border-slate-200 rounded-xl p-5 shadow-xs space-y-4">
-                <div className="flex items-center justify-between pb-3 border-b border-slate-100">
-                  <h3 className="text-xs font-bold text-slate-700 uppercase tracking-wider block">Filtro de Logística e Endereçamento</h3>
-                  <div className="flex items-center gap-4">
-                    {canExportStockSearch && (
-                      <button
-                        onClick={handleExportarEnderecamento}
-                        className="text-xs text-indigo-600 hover:text-indigo-800 transition font-bold cursor-pointer flex items-center gap-1.5 font-sans uppercase tracking-wider text-[11px]"
-                      >
-                        <Download className="w-3.5 h-3.5 text-indigo-500" />
-                        Exportar Endereçamento (EXCEL)
-                      </button>
-                    )}
-                    <button
-                      onClick={handleClearSlotsFilter}
-                      className="text-xs text-slate-400 hover:text-blue-600 transition font-medium cursor-pointer font-sans uppercase tracking-wider text-[11px]"
-                    >
-                      Limpar Filtros
-                    </button>
-                    {canExportStockSearch && (
-                      <button
-                        onClick={handleExportarEnderecamentoPDF}
-                        className="bg-red-600 hover:bg-red-700 text-white px-4 py-2 rounded-lg text-xs font-bold"
-                      >
-                        Exportar PDF
-                      </button>
-                    )}
-                  </div>
+              {/* Cabeçalho compacto: filtros são gerenciados pelo menu avançado abaixo. */}
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-4 py-3 shadow-xs">
+                <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
+                  <h3 className="text-xs font-bold uppercase tracking-wider text-slate-700">Filtro de Logística e Endereçamento</h3>
+                  {showStockDetailsInSearch && (
+                    <label className="inline-flex items-center gap-2 text-xs font-bold text-indigo-600">
+                      <input
+                        type="checkbox"
+                        checked={somenteAcimaPaletizacao}
+                        onChange={event => { setSomenteAcimaPaletizacao(event.target.checked); setSearchPage(1); }}
+                        className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                      />
+                      Apenas acima da paletização
+                    </label>
+                  )}
                 </div>
-
-                <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-6 gap-4">
-                  {
-                    <>
-                      <div>
-                        <label className="text-[10px] text-slate-450 font-bold block uppercase mb-1">Referência SKU</label>
-                        <input 
-                          type="text" 
-                          value={searchRef}
-                          onChange={(e) => { setSearchRef(e.target.value); setSearchPage(1); }}
-                          placeholder="Ex: 092, 132"
-                          className="w-full border border-slate-300 rounded-lg p-2 text-xs focus:outline-none focus:ring-1 focus:ring-blue-500 uppercase font-mono font-bold"
-                        />
-                      </div>
-
-                      <div>
-                        <label className="text-[10px] text-slate-455 font-bold block uppercase mb-1">Descrição Produto</label>
-                        <input 
-                          type="text" 
-                          value={searchDesc}
-                          onChange={(e) => { setSearchDesc(e.target.value); setSearchPage(1); }}
-                          placeholder="Ex: RASO, COUP, ETC"
-                          className="w-full border border-slate-300 rounded-lg p-2 text-xs focus:outline-none focus:ring-1 focus:ring-blue-500"
-                        />
-                      </div>
-
-                      <div>
-                        <label className="text-[10px] text-slate-450 font-bold block uppercase mb-1">
-                          Endereço / Módulo
-                        </label>
-                        <input
-                          type="text"
-                          value={searchModulo}
-                          onChange={(e) => { setSearchModulo(e.target.value); setSearchPage(1); }}
-                          placeholder="Ex.: E3M7 ou M7"
-                          className="w-full border border-slate-300 rounded-lg p-2 text-xs focus:outline-none focus:ring-1 focus:ring-blue-500 uppercase font-mono font-bold"
-                        />
-                      </div>
-
-                      <div>
-                        <label className="text-[10px] text-slate-450 font-bold block uppercase mb-1">Estoque</label>
-                        <select
-                          value={filterEstoque}
-                          onChange={(e) => { setFilterEstoque(e.target.value); setSearchPage(1); }}
-                          className="w-full border border-slate-300 bg-white rounded-lg p-2 text-xs focus:outline-none focus:ring-1 focus:ring-blue-500 font-bold"
-                        >
-                          <option value="">Todos (E1, E2, E3)</option>
-                          <option value="E1">Estoque 1 (E1)</option>
-                          <option value="E2">Estoque 2 (E2)</option>
-                          <option value="E3">Estoque 3 (E3)</option>
-                        </select>
-                      </div>
-
-                      {showSlotMetadataInSearch && <div>
-                        <label className="text-[10px] text-slate-450 font-bold block uppercase mb-1">Galpão</label>
-                        <select
-                          value={filterGalpao}
-                          onChange={(e) => { setFilterGalpao(e.target.value); setSearchPage(1); }}
-                          className="w-full border border-slate-300 bg-white rounded-lg p-2 text-xs focus:outline-none focus:ring-1 focus:ring-blue-500 font-bold"
-                        >
-                          <option value="">Todos</option>
-                          <option value="3">Galpão 3</option>
-                          <option value="12">Galpão 12</option>
-                        </select>
-                      </div>}
-
-                      {showSlotMetadataInSearch && <div>
-                        <label className="text-[10px] text-slate-450 font-bold block uppercase mb-1">Restrição</label>
-                        <select
-                          value={filterRestricao}
-                          onChange={(e) => { setFilterRestricao(e.target.value); setSearchPage(1); }}
-                          className="w-full border border-slate-300 bg-white rounded-lg p-2 text-xs focus:outline-none focus:ring-1 focus:ring-blue-500 font-bold"
-                        >
-                          <option value="">Todas</option>
-                          <option value="nenhuma">Nenhuma</option>
-                          <option value="teste">Teste</option>
-                          <option value="autorizacao">Solicitar autorização</option>
-                          <option value="outra">Outro motivo</option>
-                        </select>
-                      </div>}
-
-                      {showSlotMetadataInSearch && <div>
-                        <label className="text-[10px] text-slate-450 font-bold block uppercase mb-1">Observação</label>
-                        <input
-                          type="text"
-                          value={searchObservacao}
-                          onChange={(e) => { setSearchObservacao(e.target.value); setSearchPage(1); }}
-                          placeholder="Buscar observação"
-                          className="w-full border border-slate-300 rounded-lg p-2 text-xs focus:outline-none focus:ring-1 focus:ring-blue-500 font-bold"
-                        />
-                      </div>}
-
-                      {showStockDetailsInSearch && <label className="flex items-center gap-2 self-end pb-2">
-                        <input
-                          type="checkbox"
-                          checked={somenteAcimaPaletizacao}
-                          onChange={(e) => {
-                            setSomenteAcimaPaletizacao(e.target.checked);
-                            setSearchPage(1);
-                          }}
-                        />
-                        <span className="text-xs font-bold text-indigo-600">
-                          Apenas acima da paletização
-                        </span>
-                      </label>}
-                    </>
-                   }
+                <div className="flex flex-wrap items-center gap-2">
+                  {canExportStockSearch && (
+                    <button
+                      type="button"
+                      onClick={handleExportarEnderecamento}
+                      className="inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-[11px] font-bold uppercase tracking-wide text-indigo-600 transition hover:bg-indigo-50 hover:text-indigo-800"
+                    >
+                      <Download className="h-3.5 w-3.5" /> Excel
+                    </button>
+                  )}
+                  {canExportStockSearch && (
+                    <button
+                      type="button"
+                      onClick={handleExportarEnderecamentoPDF}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-red-600 px-3 py-2 text-[11px] font-bold text-white transition hover:bg-red-700"
+                    >
+                      <FileText className="h-3.5 w-3.5" /> PDF
+                    </button>
+                  )}
                 </div>
               </div>
+
+              <AdvancedTableToolbar
+                columns={STOCK_SEARCH_TABLE_COLUMNS}
+                filters={searchTablePreferences.filters}
+                onFiltersChange={nextFilters => { searchTablePreferences.setFilters(nextFilters); setSearchPage(1); }}
+                visibleColumns={searchTablePreferences.visibleColumns}
+                onVisibleColumnsChange={searchTablePreferences.setVisibleColumns}
+                resultCount={filteredSlots.length}
+                resultLabel="endereços"
+                onClearFilters={handleClearSlotsFilter}
+                hasActiveFilters={Boolean(somenteAcimaPaletizacao || searchTablePreferences.filters.length)}
+                onRefresh={() => { setSearchPage(1); refreshSlotsRef.current?.(); }}
+              />
 
               {/* Stats header */}
               <div className="flex justify-between items-center bg-slate-100 text-slate-600 text-xs px-4 py-2 border border-slate-200 rounded-lg font-medium">
@@ -9011,6 +9311,7 @@ const pct = total > 0 ? (occupied / total) * 100 : 0;
                       <tr className="bg-slate-100 text-slate-600 uppercase text-[10px] tracking-wider border-b border-slate-200">
                         {([
                           ["estoque", "Estoque"],
+                          ["galpao", "Galpão"],
                           ["modulo", "Módulo / Rua"],
                           ["posicao", "Posição"],
                           ["referencia", "Referência SKU"],
@@ -9023,8 +9324,9 @@ const pct = total > 0 ? (occupied / total) * 100 : 0;
                           ["observacao", "Observação"],
                         ] as Array<[SearchSortField, string]>).filter(([field]) => {
                           const detailsOnly = ["saldo", "ultimaMov", "responsavel"];
-                          const metadataOnly = ["restricao", "dataChacote", "observacao"];
-                          return (showStockDetailsInSearch || !detailsOnly.includes(field)) &&
+                          const metadataOnly = ["restricao", "dataChacote", "observacao", "galpao"];
+                          return searchTablePreferences.visibleColumns.includes(field) &&
+                            (showStockDetailsInSearch || !detailsOnly.includes(field)) &&
                             (showSlotMetadataInSearch || !metadataOnly.includes(field));
                         }).map(([field, label]) => (
                           <th
@@ -9033,9 +9335,9 @@ const pct = total > 0 ? (occupied / total) * 100 : 0;
                           >
                             <button
                               type="button"
-                              onClick={() => toggleSearchSort(field)}
+                              onClick={event => toggleSearchSort(field, event.shiftKey)}
                               className="inline-flex items-center gap-1 hover:text-indigo-700 transition"
-                              title={`Ordenar por ${label}. A ordenação é acumulativa: cada novo campo mantém os anteriores como desempate.`}
+                              title={`Ordenar por ${label}. Clique para ordenar por este campo; Shift+clique adiciona um critério de desempate.`}
                             >
                               <span>{label}</span>
                               <span className="font-black whitespace-nowrap">
@@ -9059,10 +9361,11 @@ const pct = total > 0 ? (occupied / total) * 100 : 0;
                         
                           return (
                             <tr key={s.id} className="hover:bg-slate-50 border-b border-slate-100">
-                              <td className="py-3 px-4 font-black text-blue-600 font-mono">{s.estoque.replace("E", "")}</td>
-                              <td className="py-3 px-4 font-bold font-mono text-slate-800">{s.modulo.replace(/^[RM]/i, "")}</td>
-                              <td className="py-3 px-4 font-bold font-mono text-slate-700">{s.posicao || "—"}</td>
-                              <td className="py-3 px-4 text-center">
+                              <td hidden={!searchTablePreferences.visibleColumns.includes("estoque")} className="py-3 px-4 font-black text-blue-600 font-mono">{s.estoque.replace("E", "")}</td>
+                              <td hidden={!searchTablePreferences.visibleColumns.includes("galpao")} className="py-3 px-4 font-bold text-slate-700">{s.galpao || "3"}</td>
+                              <td hidden={!searchTablePreferences.visibleColumns.includes("modulo")} className="py-3 px-4 font-bold font-mono text-slate-800">{s.modulo.replace(/^[RM]/i, "")}</td>
+                              <td hidden={!searchTablePreferences.visibleColumns.includes("posicao")} className="py-3 px-4 font-bold font-mono text-slate-700">{s.posicao || "—"}</td>
+                              <td hidden={!searchTablePreferences.visibleColumns.includes("referencia")} className="py-3 px-4 text-center">
                                 {isOccupied ? (
                                   <span className="bg-blue-50 text-blue-800 text-[10px] font-black px-2 py-0.5 rounded font-mono border border-blue-200">
                                     {s.referencia}
@@ -9071,7 +9374,7 @@ const pct = total > 0 ? (occupied / total) * 100 : 0;
                                   <span className="text-slate-300 font-bold block">—</span>
                                 )}
                               </td>
-                              {showSlotMetadataInSearch && <td className="py-3 px-4 text-center">
+                              {showSlotMetadataInSearch && <td hidden={!searchTablePreferences.visibleColumns.includes("restricao")} className="py-3 px-4 text-center">
                                 {isOccupied ? (
                                   <span className={`text-[9px] font-black uppercase px-2 py-0.5 rounded border ${
                                     (s.restricao || "nenhuma") === "nenhuma"
@@ -9088,10 +9391,10 @@ const pct = total > 0 ? (occupied / total) * 100 : 0;
                                   <span className="text-slate-300 font-bold block">—</span>
                                 )}
                               </td>}
-                              <td className="py-3 px-4 truncate max-w-[200px]">
+                              <td hidden={!searchTablePreferences.visibleColumns.includes("descricao")} className="py-3 px-4 truncate max-w-[200px]">
                                 {isOccupied ? s.descricao : <span className="text-slate-300 italic font-normal">Vaga desocupada</span>}
                               </td>
-                             {showStockDetailsInSearch && <td className="py-3 px-4 text-right font-black pr-6">
+                             {showStockDetailsInSearch && <td hidden={!searchTablePreferences.visibleColumns.includes("saldo")} className="py-3 px-4 text-right font-black pr-6">
                               {isOccupied ? (
                                 <span
                                   className={
@@ -9107,22 +9410,22 @@ const pct = total > 0 ? (occupied / total) * 100 : 0;
                               )}
                             </td>}
                               {showSlotMetadataInSearch && (
-                                <td className="py-3 px-4 font-mono text-slate-550">
+                                <td hidden={!searchTablePreferences.visibleColumns.includes("dataChacote")} className="py-3 px-4 font-mono text-slate-550">
                                   {isOccupied ? (s.dataChacote || "—") : "—"}
                                 </td>
                               )}
                               {showStockDetailsInSearch && (
-                                <td className="py-3 px-4 font-mono text-slate-500 whitespace-nowrap">
+                                <td hidden={!searchTablePreferences.visibleColumns.includes("ultimaMov")} className="py-3 px-4 font-mono text-slate-500 whitespace-nowrap">
                                   {isOccupied ? `${s.ultimaData || "—"} ${s.ultimaHora || ""}`.trim() : "—"}
                                 </td>
                               )}
                               {showStockDetailsInSearch && (
-                                <td className="py-3 px-4 text-slate-705 font-bold whitespace-nowrap">
+                                <td hidden={!searchTablePreferences.visibleColumns.includes("responsavel")} className="py-3 px-4 text-slate-705 font-bold whitespace-nowrap">
                                   {isOccupied ? s.ultimoResponsavel : "—"}
                                 </td>
                               )}
                               {showSlotMetadataInSearch && (
-                                <td className="py-3 px-4 max-w-[220px] truncate text-slate-500" title={isOccupied ? s.observacao || "" : ""}>
+                                <td hidden={!searchTablePreferences.visibleColumns.includes("observacao")} className="py-3 px-4 max-w-[220px] truncate text-slate-500" title={isOccupied ? s.observacao || "" : ""}>
                                   {isOccupied ? s.observacao || "—" : "—"}
                                 </td>
                               )}
@@ -9131,7 +9434,7 @@ const pct = total > 0 ? (occupied / total) * 100 : 0;
                         })
                       ) : (
                         <tr>
-                          <td colSpan={5 + (showStockDetailsInSearch ? 3 : 0) + (showSlotMetadataInSearch ? 3 : 0)} className="py-20 text-center text-slate-400 font-medium bg-slate-50">
+                          <td colSpan={STOCK_SEARCH_TABLE_COLUMNS.filter(column => searchTablePreferences.visibleColumns.includes(column.key)).length} className="py-20 text-center text-slate-400 font-medium bg-slate-50">
                             Nenhum endereço correspondente aos filtros de pesquisa inseridos.
                           </td>
                         </tr>
@@ -9453,34 +9756,52 @@ const pct = total > 0 ? (occupied / total) * 100 : 0;
                       </div>
                     </div>
 
+                    <AdvancedTableToolbar
+                      columns={UNITARY_POSITION_TABLE_COLUMNS}
+                      filters={unitaryTablePreferences.filters}
+                      onFiltersChange={nextFilters => { unitaryTablePreferences.setFilters(nextFilters); setUnitaryTablePage(1); }}
+                      visibleColumns={unitaryTablePreferences.visibleColumns}
+                      onVisibleColumnsChange={unitaryTablePreferences.setVisibleColumns}
+                      resultCount={filteredUnitarySlots.length}
+                      resultLabel="posições"
+                      onClearFilters={() => { unitaryTablePreferences.resetFilters(); setUnitaryTablePage(1); }}
+                      hasActiveFilters={unitaryTablePreferences.filters.length > 0}
+                      onRefresh={() => { setUnitaryTablePage(1); refreshSlotsRef.current?.(); }}
+                    />
+
                     <div className="overflow-x-auto overflow-y-auto max-h-[650px]">
                       <table className="w-full text-left text-xs border-collapse">
                         <thead>
                           <tr className="bg-slate-100 border-b border-slate-200 text-slate-500 uppercase text-[9px] tracking-wider font-bold">
-                            <th className="py-2.5 px-3 w-16">Estoque</th>
-                            <th className="py-2.5 px-3">Módulo / Rua</th>
-                            <th className="py-2.5 px-3">Posição</th>
-                            <th className="py-2.5 px-3 text-center">Referência</th>
-                            <th className="py-2.5 px-3">Descrição Produto</th>
-                            <th className="py-2.5 px-3 text-right">Saldo (pçs)</th>
-                            <th className="py-2.5 px-3 text-center font-mono">Último Operador</th>
+                            <th hidden={!unitaryTablePreferences.visibleColumns.includes("estoque")} className="py-2.5 px-3 w-16">Estoque</th>
+                            <th hidden={!unitaryTablePreferences.visibleColumns.includes("modulo")} className="py-2.5 px-3">Módulo / Rua</th>
+                            <th hidden={!unitaryTablePreferences.visibleColumns.includes("posicao")} className="py-2.5 px-3">Posição</th>
+                            <th hidden={!unitaryTablePreferences.visibleColumns.includes("referencia")} className="py-2.5 px-3 text-center">Referência</th>
+                            <th hidden={!unitaryTablePreferences.visibleColumns.includes("descricao")} className="py-2.5 px-3">Descrição Produto</th>
+                            <th hidden={!unitaryTablePreferences.visibleColumns.includes("saldo")} className="py-2.5 px-3 text-right">Saldo (pçs)</th>
+                            <th hidden={!unitaryTablePreferences.visibleColumns.includes("ultimoResponsavel")} className="py-2.5 px-3 text-center font-mono">Último Operador</th>
+                            <th hidden={!unitaryTablePreferences.visibleColumns.includes("restricao")} className="py-2.5 px-3 text-center">Restrição</th>
+                            <th hidden={!unitaryTablePreferences.visibleColumns.includes("galpao")} className="py-2.5 px-3 text-center">Galpão</th>
+                            <th hidden={!unitaryTablePreferences.visibleColumns.includes("dataChacote")} className="py-2.5 px-3">Data Chacote</th>
+                            <th hidden={!unitaryTablePreferences.visibleColumns.includes("ultimaMov")} className="py-2.5 px-3">Última Movimentação</th>
+                            <th hidden={!unitaryTablePreferences.visibleColumns.includes("observacao")} className="py-2.5 px-3">Observação</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-100 text-slate-700 font-medium font-bold">
-                          {slots.slice(0, 150).map((s) => {
+                          {paginatedUnitarySlots.map((s) => {
                             const isOccupied = s.saldo > 0;
                             return (
                               <tr key={s.id} className="hover:bg-slate-50 border-b border-slate-100">
-                                <td className="py-2.5 px-3 font-bold text-blue-600 font-mono">E{s.estoque}</td>
-                                <td className="py-2.5 px-3 font-bold font-mono text-slate-800">RM{s.modulo}</td>
-                                <td className="py-2.5 px-3 font-mono font-bold text-slate-600">
+                                <td hidden={!unitaryTablePreferences.visibleColumns.includes("estoque")} className="py-2.5 px-3 font-bold text-blue-600 font-mono">E{s.estoque}</td>
+                                <td hidden={!unitaryTablePreferences.visibleColumns.includes("modulo")} className="py-2.5 px-3 font-bold font-mono text-slate-800">RM{s.modulo}</td>
+                                <td hidden={!unitaryTablePreferences.visibleColumns.includes("posicao")} className="py-2.5 px-3 font-mono font-bold text-slate-600">
                                   {s.posicao === "" ? (
                                     <span className="text-[10px] text-amber-700 bg-amber-50 border border-amber-200/50 px-1.5 py-0.5 rounded font-sans uppercase font-bold">Corredor</span>
                                   ) : (
                                     s.posicao
                                   )}
                                 </td>
-                                <td className="py-2.5 px-3 text-center font-bold font-mono text-xs">
+                                <td hidden={!unitaryTablePreferences.visibleColumns.includes("referencia")} className="py-2.5 px-3 text-center font-bold font-mono text-xs">
                                   {isOccupied ? (
                                     <span className="bg-blue-50 text-blue-800 px-1.5 py-0.5 rounded border border-blue-100 font-black">
                                       {s.referencia}
@@ -9489,21 +9810,41 @@ const pct = total > 0 ? (occupied / total) * 100 : 0;
                                     "—"
                                   )}
                                 </td>
-                                <td className="py-2.5 px-3 text-[11px] truncate max-w-[200px]" title={s.descricao}>
+                                <td hidden={!unitaryTablePreferences.visibleColumns.includes("descricao")} className="py-2.5 px-3 text-[11px] truncate max-w-[200px]" title={s.descricao}>
                                   {s.descricao || <span className="text-slate-350 italic font-mono">Posição vazia</span>}
                                 </td>
-                                <td className={`py-2.5 px-3 text-right font-bold ${isOccupied ? "text-slate-800" : "text-slate-350"}`}>
+                                <td hidden={!unitaryTablePreferences.visibleColumns.includes("saldo")} className={`py-2.5 px-3 text-right font-bold ${isOccupied ? "text-slate-800" : "text-slate-350"}`}>
                                   {s.saldo.toLocaleString()} pçs
                                 </td>
-                                <td className="py-2.5 px-3 text-center text-[10px] text-slate-400 font-mono truncate max-w-[120px]">
+                                <td hidden={!unitaryTablePreferences.visibleColumns.includes("ultimoResponsavel")} className="py-2.5 px-3 text-center text-[10px] text-slate-400 font-mono truncate max-w-[120px]">
                                   {s.ultimoResponsavel || "—"}
                                 </td>
+                                <td hidden={!unitaryTablePreferences.visibleColumns.includes("restricao")} className="py-2.5 px-3 text-center text-[10px] font-bold text-slate-500">{s.restricao || "nenhuma"}</td>
+                                <td hidden={!unitaryTablePreferences.visibleColumns.includes("galpao")} className="py-2.5 px-3 text-center text-slate-600">{s.galpao || "3"}</td>
+                                <td hidden={!unitaryTablePreferences.visibleColumns.includes("dataChacote")} className="py-2.5 px-3 font-mono text-slate-500">{s.dataChacote || "—"}</td>
+                                <td hidden={!unitaryTablePreferences.visibleColumns.includes("ultimaMov")} className="py-2.5 px-3 font-mono text-slate-500">{`${s.ultimaData || "—"} ${s.ultimaHora || ""}`.trim()}</td>
+                                <td hidden={!unitaryTablePreferences.visibleColumns.includes("observacao")} className="py-2.5 px-3 max-w-[220px] truncate text-slate-500" title={s.observacao || ""}>{s.observacao || "—"}</td>
                               </tr>
                             );
                           })}
+                          {paginatedUnitarySlots.length === 0 && (
+                            <tr>
+                              <td colSpan={UNITARY_POSITION_TABLE_COLUMNS.filter(column => unitaryTablePreferences.visibleColumns.includes(column.key)).length} className="py-10 text-center text-slate-400">Nenhuma posição corresponde aos filtros selecionados.</td>
+                            </tr>
+                          )}
                         </tbody>
                       </table>
                     </div>
+                    {filteredUnitarySlots.length > UNITARY_POSITION_PAGE_SIZE && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3 text-xs">
+                        <span className="text-slate-500">Mostrando {((effectiveUnitaryPage - 1) * UNITARY_POSITION_PAGE_SIZE + 1).toLocaleString("pt-BR")} a {Math.min(effectiveUnitaryPage * UNITARY_POSITION_PAGE_SIZE, filteredUnitarySlots.length).toLocaleString("pt-BR")} de {filteredUnitarySlots.length.toLocaleString("pt-BR")} posições</span>
+                        <div className="flex gap-2">
+                          <button type="button" onClick={() => setUnitaryTablePage(page => Math.max(1, page - 1))} disabled={effectiveUnitaryPage <= 1} className="rounded-lg border border-slate-200 px-3 py-1.5 font-bold text-slate-600 disabled:opacity-40">Anterior</button>
+                          <span className="px-2 py-1.5 font-bold text-slate-500">{effectiveUnitaryPage} / {totalUnitaryPages}</span>
+                          <button type="button" onClick={() => setUnitaryTablePage(page => Math.min(totalUnitaryPages, page + 1))} disabled={effectiveUnitaryPage >= totalUnitaryPages} className="rounded-lg border border-slate-200 px-3 py-1.5 font-bold text-slate-600 disabled:opacity-40">Próxima</button>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 </div>
               ) : (
@@ -10005,95 +10346,9 @@ const pct = total > 0 ? (occupied / total) * 100 : 0;
               h => h.data >= histDateStart && h.data <= histDateEnd
             );
 
-            const filteredHistory = historyForView.filter((h) => {
+            const filteredHistory = filterHistoryRows(historyForView);
 
-                if (histSearchSku.trim()) {
-                  let cleanIn = histSearchSku.trim().toUpperCase();
-              
-                  if (cleanIn.startsWith("S")) {
-                    cleanIn = cleanIn.slice(1);
-                  }
-              
-                  let cleanH = String(h.referencia || "").toUpperCase();
-              
-                  if (cleanH.startsWith("S")) {
-                    cleanH = cleanH.slice(1);
-                  }
-              
-                  if (!cleanH.includes(cleanIn)) {
-                    return false;
-                  }
-                }
-              
-               if (histFilterEstoque) {
-
-                const cleanH = String(h.estoque).trim();
-                const cleanF = String(histFilterEstoque).trim();
-              
-                if (cleanH !== cleanF) {
-                  return false;
-                }
-              }
-              
-                if (histFilterModulo.trim()) {
-              
-                  const cleanH = String(h.modulo || "")
-                    .replace(/^[RM]/i, "");
-              
-                  const cleanF = histFilterModulo
-                    .trim()
-                    .replace(/^[RM]/i, "");
-              
-                  if (!cleanH.includes(cleanF)) {
-                    return false;
-                  }
-                }
-              
-                if (histFilterPosicao.trim()) {
-              
-                  const cleanH = String(h.posicao || "")
-                    .replace(/^[RMG]/i, "")
-                    .toUpperCase();
-              
-                  const cleanF = histFilterPosicao
-                    .trim()
-                    .replace(/^[RMG]/i, "")
-                    .toUpperCase();
-              
-                  if (!cleanH.includes(cleanF)) {
-                    return false;
-                  }
-                }
-              
-                return true;
-              });
-
-            const sortedFilteredHistory = [...filteredHistory].sort((a, b) => {
-              const valueA = a[historySortField];
-              const valueB = b[historySortField];
-              let comparison = 0;
-
-              if (historySortField === "quantidade") {
-                comparison = Number(valueA || 0) - Number(valueB || 0);
-              } else if (historySortField === "estoque" || historySortField === "modulo") {
-                const numberA = Number(String(valueA ?? "").replace(/\D/g, ""));
-                const numberB = Number(String(valueB ?? "").replace(/\D/g, ""));
-                comparison = numberA - numberB;
-                if (!Number.isFinite(comparison) || comparison === 0) {
-                  comparison = String(valueA ?? "").localeCompare(String(valueB ?? ""), "pt-BR", { numeric: true });
-                }
-              } else {
-                comparison = String(valueA ?? "").localeCompare(String(valueB ?? ""), "pt-BR", { numeric: true, sensitivity: "base" });
-              }
-
-              if (comparison === 0) {
-                comparison = String(b.data ?? "").localeCompare(String(a.data ?? "")) ||
-                  String(b.hora ?? "").localeCompare(String(a.hora ?? "")) ||
-                  String(b.id ?? "").localeCompare(String(a.id ?? ""));
-              }
-
-              return historySortDirection === "asc" ? comparison : -comparison;
-            });
+            const sortedFilteredHistory = sortHistoryRows(filteredHistory);
 
             return (
               <div className="space-y-6">
@@ -10121,6 +10376,8 @@ const pct = total > 0 ? (occupied / total) * 100 : 0;
                   <StockBalanceHistoryPanel
                     canExportReports={canExportHistory}
                     requestReportExportPermission={() => requestReportExportPermission(["history.view"])}
+                    enableAdvancedTable
+                    preferenceUserKey={tablePreferenceUserKey}
                   />
                 )}
                 <div hidden={historyContentTab !== "movements"} className="bg-white border border-slate-200 rounded-xl p-6 shadow-xs">
@@ -10142,14 +10399,24 @@ const pct = total > 0 ? (occupied / total) * 100 : 0;
                         Todo histórico
                       </label>
                       {canExportHistory && (
-                        <button
-                          onClick={handleExportarHistorico}
-                          disabled={historyExportLoading}
-                          className="bg-indigo-50 hover:bg-indigo-100 disabled:opacity-60 border border-indigo-200 text-indigo-700 rounded-lg px-4 py-2 text-xs font-bold transition flex items-center gap-1.5 cursor-pointer uppercase tracking-wider font-sans whitespace-nowrap"
-                        >
-                          <Download className="w-3.5 h-3.5 text-indigo-600" />
-                          {historyExportLoading ? "Exportando..." : "Exportar Histórico"}
-                        </button>
+                        <>
+                          <button
+                            onClick={handleExportarHistorico}
+                            disabled={historyExportLoading}
+                            className="bg-emerald-50 hover:bg-emerald-100 disabled:opacity-60 border border-emerald-200 text-emerald-700 rounded-lg px-3 py-2 text-xs font-bold transition flex items-center gap-1.5 cursor-pointer uppercase tracking-wider font-sans whitespace-nowrap"
+                          >
+                            <FileSpreadsheet className="w-3.5 h-3.5" />
+                            Excel
+                          </button>
+                          <button
+                            onClick={handleExportarHistoricoPDF}
+                            disabled={historyExportLoading}
+                            className="bg-rose-50 hover:bg-rose-100 disabled:opacity-60 border border-rose-200 text-rose-700 rounded-lg px-3 py-2 text-xs font-bold transition flex items-center gap-1.5 cursor-pointer uppercase tracking-wider font-sans whitespace-nowrap"
+                          >
+                            <FileText className="w-3.5 h-3.5" />
+                            PDF
+                          </button>
+                        </>
                       )}
                     </div>
                   </div>
@@ -10202,52 +10469,18 @@ const pct = total > 0 ? (occupied / total) * 100 : 0;
                     </div>
                   </div>
 
-                  {/* Filtros de Pesquisa */}
-                  <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 mb-4 grid grid-cols-1 sm:grid-cols-4 gap-3 text-xs font-sans">
-                    <div>
-                      <label className="text-[10px] text-slate-400 block font-bold mb-1 uppercase">Buscar SKU</label>
-                      <input 
-                        type="text"
-                        placeholder="Ex: 092"
-                        value={histSearchSku}
-                        onChange={(e) => setHistSearchSku(e.target.value)}
-                        className="w-full bg-white border border-slate-300 rounded p-1.5 font-bold font-mono text-slate-800 uppercase focus:outline-none focus:ring-1 focus:ring-blue-500"
-                      />
-                    </div>
-                    <div>
-                      <label className="text-[10px] text-slate-400 block font-bold mb-1 uppercase">Estoque</label>
-                      <select
-                        value={histFilterEstoque}
-                        onChange={(e) => setHistFilterEstoque(e.target.value)}
-                        className="w-full bg-white border border-slate-300 rounded p-1.5 font-bold text-slate-800 focus:outline-none"
-                      >
-                        <option value="">Todos</option>
-                        <option value="1">1</option>
-                        <option value="2">2</option>
-                        <option value="3">3</option>
-                      </select>
-                    </div>
-                    <div>
-                      <label className="text-[10px] text-slate-400 block font-bold mb-1 uppercase">Módulo / Rua</label>
-                      <input 
-                        type="text"
-                        placeholder="Ex: 11"
-                        value={histFilterModulo}
-                        onChange={(e) => setHistFilterModulo(e.target.value)}
-                        className="w-full bg-white border border-slate-300 rounded p-1.5 font-bold font-mono text-slate-800 focus:outline-none focus:ring-1 focus:ring-blue-500"
-                      />
-                    </div>
-                    <div>
-                      <label className="text-[10px] text-slate-400 block font-bold mb-1 uppercase">Posição</label>
-                      <input 
-                        type="text"
-                        placeholder="Ex: A1"
-                        value={histFilterPosicao}
-                        onChange={(e) => setHistFilterPosicao(e.target.value)}
-                        className="w-full bg-white border border-slate-300 rounded p-1.5 font-bold font-mono text-slate-800 focus:outline-none focus:ring-1 focus:ring-blue-500"
-                      />
-                    </div>
-                  </div>
+                  <AdvancedTableToolbar
+                    columns={MOVEMENT_HISTORY_TABLE_COLUMNS}
+                    filters={movementTablePreferences.filters}
+                    onFiltersChange={movementTablePreferences.setFilters}
+                    visibleColumns={movementTablePreferences.visibleColumns}
+                    onVisibleColumnsChange={movementTablePreferences.setVisibleColumns}
+                    resultCount={sortedFilteredHistory.length}
+                    resultLabel="movimentações"
+                    onClearFilters={movementTablePreferences.resetFilters}
+                    hasActiveFilters={movementTablePreferences.filters.length > 0}
+                    onRefresh={() => { void handleHistoryPeriodSearch(); }}
+                  />
 
                   <div className="flex flex-wrap items-center justify-end gap-2 mb-2 text-xs">
                     <label htmlFor="history-sort-field" className="font-bold text-slate-500">Ordenar por</label>
@@ -10280,19 +10513,19 @@ const pct = total > 0 ? (occupied / total) * 100 : 0;
                     <table className="w-full text-left text-xs border-collapse">
                       <thead>
                         <tr className="bg-slate-100 border-b border-slate-200 text-slate-605 uppercase text-[10px] tracking-wider font-bold">
-                          <th className="py-3.5 px-4">Data Registro</th>
-                          <th className="py-3.5 px-4">Efetuado por</th>
-                          <th className="py-3.5 px-4 font-mono">Estoque</th>
-                          <th className="py-3.5 px-4">Galpão</th>
-                          <th className="py-3.5 px-4">Módulo / Rua</th>
-                          <th className="py-3.5 px-4">Posição</th>
-                          <th className="py-3.5 px-4 font-mono text-center">Referência</th>
-                          <th className="py-3.5 px-4 text-right">Quantidade</th>
-                          <th className="py-3.5 px-4 text-center">Tipo</th>
-                          <th className="py-3.5 px-4 font-mono">Data Chacote</th>
-                          <th className="py-3.5 px-4">Responsável Físico</th>
-                          <th className="py-3.5 px-4">Observação</th>
-                          <th className="py-3.5 px-4">Hora</th>
+                          <th hidden={!movementTablePreferences.visibleColumns.includes("dataLancamento")} className="py-3.5 px-4">Data Registro</th>
+                          <th hidden={!movementTablePreferences.visibleColumns.includes("quemLancou")} className="py-3.5 px-4">Efetuado por</th>
+                          <th hidden={!movementTablePreferences.visibleColumns.includes("estoque")} className="py-3.5 px-4 font-mono">Estoque</th>
+                          <th hidden={!movementTablePreferences.visibleColumns.includes("galpao")} className="py-3.5 px-4">Galpão</th>
+                          <th hidden={!movementTablePreferences.visibleColumns.includes("modulo")} className="py-3.5 px-4">Módulo / Rua</th>
+                          <th hidden={!movementTablePreferences.visibleColumns.includes("posicao")} className="py-3.5 px-4">Posição</th>
+                          <th hidden={!movementTablePreferences.visibleColumns.includes("referencia")} className="py-3.5 px-4 font-mono text-center">Referência</th>
+                          <th hidden={!movementTablePreferences.visibleColumns.includes("quantidade")} className="py-3.5 px-4 text-right">Quantidade</th>
+                          <th hidden={!movementTablePreferences.visibleColumns.includes("tipo")} className="py-3.5 px-4 text-center">Tipo</th>
+                          <th hidden={!movementTablePreferences.visibleColumns.includes("dataChacote")} className="py-3.5 px-4 font-mono">Data Chacote</th>
+                          <th hidden={!movementTablePreferences.visibleColumns.includes("responsavel")} className="py-3.5 px-4">Responsável Físico</th>
+                          <th hidden={!movementTablePreferences.visibleColumns.includes("observacao")} className="py-3.5 px-4">Observação</th>
+                          <th hidden={!movementTablePreferences.visibleColumns.includes("hora")} className="py-3.5 px-4">Hora</th>
 
                         </tr>
                       </thead>
@@ -10301,19 +10534,19 @@ const pct = total > 0 ? (occupied / total) * 100 : 0;
                         {sortedFilteredHistory.length > 0 ? (
                           sortedFilteredHistory.map((h) => (
                             <tr key={h.id} className="hover:bg-slate-50 border-b border-slate-100">
-                              <td className="py-3 px-4 font-mono text-slate-500">{h.dataLancamento}</td>
-                              <td className="py-3 px-4 text-slate-800">{h.quemLancou}</td>
-                              <td className="py-3 px-4 font-black text-slate-850 font-mono">{h.estoque.replace("E", "")}</td>
-                              <td className="py-3 px-4 font-bold text-slate-800">{h.galpao || "3"}</td>
-                              <td className="py-3 px-4 font-bold font-mono text-slate-800">{h.modulo.replace(/^[RM]/i, "")}</td>
-                              <td className="py-3 px-4 font-bold font-mono text-slate-700">{h.posicao || "—"}</td>
-                              <td className="py-3 px-4 text-center">
+                              <td hidden={!movementTablePreferences.visibleColumns.includes("dataLancamento")} className="py-3 px-4 font-mono text-slate-500">{h.dataLancamento}</td>
+                              <td hidden={!movementTablePreferences.visibleColumns.includes("quemLancou")} className="py-3 px-4 text-slate-800">{h.quemLancou}</td>
+                              <td hidden={!movementTablePreferences.visibleColumns.includes("estoque")} className="py-3 px-4 font-black text-slate-850 font-mono">{h.estoque.replace("E", "")}</td>
+                              <td hidden={!movementTablePreferences.visibleColumns.includes("galpao")} className="py-3 px-4 font-bold text-slate-800">{h.galpao || "3"}</td>
+                              <td hidden={!movementTablePreferences.visibleColumns.includes("modulo")} className="py-3 px-4 font-bold font-mono text-slate-800">{h.modulo.replace(/^[RM]/i, "")}</td>
+                              <td hidden={!movementTablePreferences.visibleColumns.includes("posicao")} className="py-3 px-4 font-bold font-mono text-slate-700">{h.posicao || "—"}</td>
+                              <td hidden={!movementTablePreferences.visibleColumns.includes("referencia")} className="py-3 px-4 text-center">
                                 <span className="bg-slate-100 text-slate-800 text-[10px] font-bold px-2 py-0.5 rounded font-mono border border-slate-200">
                                   {h.referencia}
                                 </span>
                               </td>
-                              <td className="py-3 px-4 text-right font-black pr-6">{h.quantidade.toLocaleString()} pçs</td>
-                              <td className="py-3 px-4 text-center animate-fade-in">
+                              <td hidden={!movementTablePreferences.visibleColumns.includes("quantidade")} className="py-3 px-4 text-right font-black pr-6">{h.quantidade.toLocaleString()} pçs</td>
+                              <td hidden={!movementTablePreferences.visibleColumns.includes("tipo")} className="py-3 px-4 text-center animate-fade-in">
                                 <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
                                   h.tipo === "Entrada" 
                                     ? "bg-emerald-50 text-emerald-700 border-emerald-100" 
@@ -10322,16 +10555,20 @@ const pct = total > 0 ? (occupied / total) * 100 : 0;
                                   {h.tipo}
                                 </span>
                               </td>
-                              <td className="py-3 px-4 font-mono text-slate-500">{h.dataChacote || "—"}</td>
-                              <td className="py-3 px-4 font-bold text-slate-650">{h.responsavel}</td>
-                              <td className="py-3 px-4 max-w-[260px] truncate text-slate-500">{h.observacao || "—"}</td>
-                              <td className="py-3 px-4 font-mono text-slate-500">{h.hora}</td>
-
+                              <td hidden={!movementTablePreferences.visibleColumns.includes("dataChacote")} className="py-3 px-4 font-mono text-slate-500">{h.dataChacote || "—"}</td>
+                              <td hidden={!movementTablePreferences.visibleColumns.includes("responsavel")} className="py-3 px-4 font-bold text-slate-650">{h.responsavel}</td>
+                              <td hidden={!movementTablePreferences.visibleColumns.includes("observacao")} className="py-3 px-4 max-w-[260px] truncate text-slate-500">{h.observacao || "—"}</td>
+                              <td hidden={!movementTablePreferences.visibleColumns.includes("hora")} className="py-3 px-4 font-mono text-slate-500">{h.hora}</td>
+                              <td hidden={!movementTablePreferences.visibleColumns.includes("id")} className="py-3 px-4 font-mono text-[10px] text-slate-500">{h.id}</td>
+                              <td hidden={!movementTablePreferences.visibleColumns.includes("naturezaTransacao")} className="py-3 px-4 text-slate-600">{h.naturezaTransacao || "—"}</td>
+                              <td hidden={!movementTablePreferences.visibleColumns.includes("saldoAnterior")} className="py-3 px-4 text-right tabular-nums text-slate-600">{h.saldoAnterior === null || h.saldoAnterior === undefined ? "—" : `${h.saldoAnterior.toLocaleString()} pçs`}</td>
+                              <td hidden={!movementTablePreferences.visibleColumns.includes("saldoFinal")} className="py-3 px-4 text-right tabular-nums font-bold text-slate-700">{h.saldoFinal === null || h.saldoFinal === undefined ? "—" : `${h.saldoFinal.toLocaleString()} pçs`}</td>
+                              <td hidden={!movementTablePreferences.visibleColumns.includes("restricao")} className="py-3 px-4 text-center text-slate-500">{h.restricao || "nenhuma"}</td>
                             </tr>
                           ))
                         ) : (
                           <tr>
-                            <td colSpan={13} className="py-20 text-center text-slate-400 font-semibold bg-slate-50">
+                            <td colSpan={MOVEMENT_HISTORY_TABLE_COLUMNS.filter(column => movementTablePreferences.visibleColumns.includes(column.key)).length} className="py-20 text-center text-slate-400 font-semibold bg-slate-50">
                               Nenhuma movimentação registrada no Supabase corresponde aos filtros selecionados.
                             </td>
                           </tr>
@@ -10353,9 +10590,14 @@ const pct = total > 0 ? (occupied / total) * 100 : 0;
               operator={operator}
               launchDate={launchDate}
               onResolveDivergencia={handleMobileResolveDivergencia}
+              onResolveE1SkuDivergencia={handleResolveE1SkuDivergencia}
+              onReclassifyAuxiliaryIdentity={handleReclassifyAuxiliaryIdentity}
               hasAccess={hasAccess}
               canResolveDivergences={permissionEnforcementEnabled
-                ? canUseAppPermissionForUi("divergences.view") && canUseAppPermissionForUi("divergences.resolve")
+                ? canUseAppPermissionForUi("divergences.view") && canUseAppPermissionForUi("divergences.resolve") && canUseAppPermissionForUi("stock.physical_correction")
+                : canExecuteOperations(currentUser.role)}
+              canReclassifyIdentity={permissionEnforcementEnabled
+                ? canUseAppPermissionForUi("divergences.view") && canUseAppPermissionForUi("divergences.resolve") && canUseAppPermissionForUi("stock.physical_correction") && canUseAppPermissionForUi("map.metadata.edit")
                 : canExecuteOperations(currentUser.role)}
               canExportReports={canExportDivergences}
               requestReportExportPermission={() => requestReportExportPermission(["divergences.view"])}

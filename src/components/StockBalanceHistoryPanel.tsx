@@ -5,6 +5,15 @@ import * as XLSX from "xlsx";
 import { CalendarDays, FileSpreadsheet, FileText, Loader2, Search, RefreshCw, PackageSearch } from "lucide-react";
 import { supabase } from "../lib/supabase";
 import { guardedSupabaseRequest } from "../lib/supabaseRequestGuard";
+import { AdvancedTableToolbar } from "./AdvancedTableToolbar";
+import { useAdvancedTablePreferences } from "../hooks/useAdvancedTablePreferences";
+import { applyAdvancedTableFilters, getAdvancedTableOperatorLabel } from "../lib/advancedTableModel";
+import { DAILY_STOCK_HISTORY_TABLE_COLUMNS } from "../lib/advancedTableColumns";
+import {
+  createStockBalanceHistoryPdfRow,
+  createStockBalanceHistorySpreadsheetRow,
+  getStockBalanceHistoryPdfHeaders,
+} from "../lib/stockBalanceHistoryExportProjection";
 
 type StockBalanceSnapshot = {
   snapshot_date: string;
@@ -22,6 +31,8 @@ type StockBalanceSnapshot = {
 interface StockBalanceHistoryPanelProps {
   canExportReports: boolean;
   requestReportExportPermission?: () => Promise<boolean>;
+  enableAdvancedTable?: boolean;
+  preferenceUserKey?: string;
 }
 
 const getLocalIsoDate = (date = new Date()): string => {
@@ -53,19 +64,13 @@ const normalizeSearchText = (value: string): string =>
     .toLocaleUpperCase("pt-BR")
     .trim();
 
-const buildExportRows = (rows: StockBalanceSnapshot[]) => rows.map(row => ({
-  Referencia: row.is_unidentified ? "SEM REFERENCIA" : row.reference,
-  Descricao: row.description || "",
-  Saldo_E1_Pecas: Number(row.pieces_e1 || 0),
-  Saldo_E2_Pecas: Number(row.pieces_e2 || 0),
-  Saldo_E3_Pecas: Number(row.pieces_e3 || 0),
-  Saldo_Total_Pecas: Number(row.total_pieces || 0),
-  Posicoes_Com_Saldo: Number(row.occupied_addresses || 0),
-}));
+
 
 export const StockBalanceHistoryPanel: React.FC<StockBalanceHistoryPanelProps> = ({
   canExportReports,
   requestReportExportPermission,
+  enableAdvancedTable = false,
+  preferenceUserKey = "anonymous",
 }) => {
   const [selectedDate, setSelectedDate] = useState("");
   const [searchInput, setSearchInput] = useState("");
@@ -77,6 +82,12 @@ export const StockBalanceHistoryPanel: React.FC<StockBalanceHistoryPanelProps> =
   const [loadingRows, setLoadingRows] = useState(false);
   const [error, setError] = useState("");
   const [initialized, setInitialized] = useState(false);
+  const tablePreferences = useAdvancedTablePreferences(
+    "daily-stock-history-desktop",
+    preferenceUserKey,
+    DAILY_STOCK_HISTORY_TABLE_COLUMNS,
+    enableAdvancedTable,
+  );
 
   useEffect(() => {
     let active = true;
@@ -167,14 +178,26 @@ export const StockBalanceHistoryPanel: React.FC<StockBalanceHistoryPanelProps> =
   }, [initialized, selectedDate, loadSnapshots]);
 
   const rows = useMemo(() => {
-    const term = normalizeSearchText(appliedSearch);
-    if (!term) return snapshotRows;
-    return snapshotRows.filter(row =>
-      normalizeSearchText(row.reference).includes(term) ||
-      normalizeSearchText(row.description).includes(term) ||
-      (row.is_unidentified && normalizeSearchText("sem referencia").includes(term))
+    const term = enableAdvancedTable ? "" : normalizeSearchText(appliedSearch);
+    const searchedRows = !term
+      ? snapshotRows
+      : snapshotRows.filter(row =>
+          normalizeSearchText(row.reference).includes(term) ||
+          normalizeSearchText(row.description).includes(term) ||
+          (row.is_unidentified && normalizeSearchText("sem referencia").includes(term))
+        );
+
+    return applyAdvancedTableFilters<StockBalanceSnapshot>(
+      searchedRows,
+      tablePreferences.filters,
+      DAILY_STOCK_HISTORY_TABLE_COLUMNS,
+      (row, key) => {
+        if (key === "referenceStatus") return row.is_unidentified ? "unidentified" : "identified";
+        if (key === "capturedAt") return row.created_at;
+        return (row as unknown as Record<string, unknown>)[key];
+      },
     );
-  }, [snapshotRows, appliedSearch]);
+  }, [snapshotRows, appliedSearch, enableAdvancedTable, tablePreferences.filters]);
 
   const totals = useMemo(() => rows.reduce((acc, row) => ({
     skuCount: acc.skuCount + 1,
@@ -183,6 +206,21 @@ export const StockBalanceHistoryPanel: React.FC<StockBalanceHistoryPanelProps> =
     piecesE3: acc.piecesE3 + Number(row.pieces_e3 || 0),
     totalPieces: acc.totalPieces + Number(row.total_pieces || 0),
   }), { skuCount: 0, piecesE1: 0, piecesE2: 0, piecesE3: 0, totalPieces: 0 }), [rows]);
+
+  const getAppliedFilterSummary = (): string => {
+    if (!enableAdvancedTable) return appliedSearch || "Todos os SKUs";
+    const summaries = tablePreferences.filters.map(filter => {
+      const column = DAILY_STOCK_HISTORY_TABLE_COLUMNS.find(item => item.key === filter.columnKey);
+      if (!column) return "";
+      const value = filter.operator === "isEmpty" || filter.operator === "isNotEmpty"
+        ? ""
+        : filter.operator === "between"
+          ? `${filter.value} a ${filter.valueTo ?? ""}`
+          : filter.value;
+      return `${column.label} ${getAdvancedTableOperatorLabel(filter.operator)}${value ? ` ${value}` : ""}`;
+    }).filter(Boolean);
+    return summaries.join(" | ") || "Todos os SKUs";
+  };
 
   const confirmExportPermission = async (): Promise<boolean> => {
     if (!canExportReports) {
@@ -194,21 +232,29 @@ export const StockBalanceHistoryPanel: React.FC<StockBalanceHistoryPanelProps> =
   };
 
   const exportExcel = async () => {
-    if (rows.length === 0 || !(await confirmExportPermission())) return;
+    const rowsToExport = rows.slice();
+    if (rowsToExport.length === 0 || !(await confirmExportPermission())) return;
 
+    const filterSummary = getAppliedFilterSummary();
     const workbook = XLSX.utils.book_new();
-    const details = XLSX.utils.json_to_sheet(buildExportRows(rows));
-    details["!cols"] = [
-      { wch: 18 }, { wch: 52 }, { wch: 18 }, { wch: 18 },
-      { wch: 18 }, { wch: 20 }, { wch: 20 },
-    ];
+    const details = XLSX.utils.json_to_sheet(rowsToExport.map(row => createStockBalanceHistorySpreadsheetRow(row, enableAdvancedTable)));
+    details["!cols"] = enableAdvancedTable
+      ? [
+          { wch: 18 }, { wch: 52 }, { wch: 22 }, { wch: 24 },
+          { wch: 18 }, { wch: 18 }, { wch: 18 }, { wch: 20 }, { wch: 20 },
+        ]
+      : [
+          { wch: 18 }, { wch: 52 }, { wch: 18 }, { wch: 18 },
+          { wch: 18 }, { wch: 20 }, { wch: 20 },
+        ];
     XLSX.utils.book_append_sheet(workbook, details, "Saldo por SKU");
 
     const summary = XLSX.utils.aoa_to_sheet([
       ["Relatório de saldo histórico por SKU"],
       ["Data da fotografia", formatDate(selectedDate)],
       ["Capturado em", formatTimestamp(capturedAt)],
-      ["Filtro aplicado", appliedSearch || "Todos os SKUs"],
+      ["Filtros aplicados", filterSummary],
+      ["SKUs exportados", rowsToExport.length],
       ["SKUs exibidos", totals.skuCount],
       ["Saldo E1 (peças)", totals.piecesE1],
       ["Saldo E2 (peças)", totals.piecesE2],
@@ -222,8 +268,10 @@ export const StockBalanceHistoryPanel: React.FC<StockBalanceHistoryPanelProps> =
   };
 
   const exportPdf = async () => {
-    if (rows.length === 0 || !(await confirmExportPermission())) return;
+    const rowsToExport = rows.slice();
+    if (rowsToExport.length === 0 || !(await confirmExportPermission())) return;
 
+    const filterSummary = getAppliedFilterSummary();
     const document = new jsPDF({ orientation: "landscape", format: "a4" });
     const pageWidth = document.internal.pageSize.getWidth();
     const pageHeight = document.internal.pageSize.getHeight();
@@ -238,25 +286,28 @@ export const StockBalanceHistoryPanel: React.FC<StockBalanceHistoryPanelProps> =
     document.setFont("helvetica", "normal");
     document.setFontSize(8);
     document.text(`Data da fotografia: ${formatDate(selectedDate)}  |  Capturado em: ${formatTimestamp(capturedAt)}`, 14, 32);
-    document.text(`Filtro: ${appliedSearch || "Todos os SKUs"}  |  SKUs exibidos: ${formatNumber(totals.skuCount)}  |  Saldo exibido: ${formatNumber(totals.totalPieces)} pecas`, 14, 38);
+    const filterLines = document.splitTextToSize(`Filtros: ${filterSummary}`, pageWidth - 28);
+    document.text(filterLines, 14, 38);
+    const summaryY = 38 + filterLines.length * 3.5 + 2;
+    document.text(`SKUs exportados: ${formatNumber(rowsToExport.length)}  |  Saldo exibido: ${formatNumber(totals.totalPieces)} pecas`, 14, summaryY);
+    const tableStartY = summaryY + 6;
 
     autoTable(document, {
-      startY: 44,
-      margin: { top: 44, bottom: 14, left: 14, right: 14 },
-      head: [["Referencia", "Descricao", "E1 (pecas)", "E2 (pecas)", "E3 (pecas)", "Saldo total", "Posicoes"]],
-      body: rows.map(row => [
-        row.is_unidentified ? "SEM REFERENCIA" : row.reference,
-        row.description || "-",
-        formatNumber(row.pieces_e1),
-        formatNumber(row.pieces_e2),
-        formatNumber(row.pieces_e3),
-        formatNumber(row.total_pieces),
-        formatNumber(row.occupied_addresses),
-      ]),
+      startY: tableStartY,
+      margin: { top: tableStartY, bottom: 14, left: 14, right: 14 },
+      head: [getStockBalanceHistoryPdfHeaders(enableAdvancedTable)],
+      body: rowsToExport.map(row => createStockBalanceHistoryPdfRow(
+        row,
+        enableAdvancedTable,
+        formatNumber,
+        formatTimestamp,
+      )),
       styles: { font: "helvetica", fontSize: 7, cellPadding: 2, overflow: "linebreak", textColor: [51, 65, 85] },
       headStyles: { fillColor: [30, 41, 59], textColor: [255, 255, 255], fontStyle: "bold", fontSize: 7 },
       alternateRowStyles: { fillColor: [248, 250, 252] },
-      columnStyles: { 0: { cellWidth: 25 }, 1: { cellWidth: 93 }, 2: { cellWidth: 25 }, 3: { cellWidth: 25 }, 4: { cellWidth: 25 }, 5: { cellWidth: 28 }, 6: { cellWidth: 19 } },
+      columnStyles: enableAdvancedTable
+        ? { 0: { cellWidth: 25 }, 1: { cellWidth: 78 }, 2: { cellWidth: 25 }, 3: { cellWidth: 35 }, 4: { cellWidth: 20 }, 5: { cellWidth: 20 }, 6: { cellWidth: 20 }, 7: { cellWidth: 25 }, 8: { cellWidth: 19 } }
+        : { 0: { cellWidth: 25 }, 1: { cellWidth: 93 }, 2: { cellWidth: 25 }, 3: { cellWidth: 25 }, 4: { cellWidth: 25 }, 5: { cellWidth: 28 }, 6: { cellWidth: 19 } },
       didDrawPage: () => {
         document.setDrawColor(203, 213, 225);
         document.line(14, pageHeight - 10, pageWidth - 14, pageHeight - 10);
@@ -277,7 +328,7 @@ export const StockBalanceHistoryPanel: React.FC<StockBalanceHistoryPanelProps> =
   };
 
   return (
-    <section className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xs">
+    <section className="rounded-xl border border-slate-200 bg-white shadow-xs">
       <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 p-4 sm:p-5">
         <div>
           <div className="flex items-center gap-2">
@@ -302,7 +353,7 @@ export const StockBalanceHistoryPanel: React.FC<StockBalanceHistoryPanelProps> =
         </div>
       </div>
 
-      <form onSubmit={applySearch} className="grid grid-cols-1 gap-3 border-b border-slate-100 bg-slate-50 p-4 sm:grid-cols-[180px_minmax(0,1fr)_auto_auto] sm:items-end">
+      <form onSubmit={applySearch} className={`grid grid-cols-1 gap-3 border-b border-slate-100 bg-slate-50 p-4 sm:items-end ${enableAdvancedTable ? "sm:grid-cols-[180px_minmax(0,1fr)]" : "sm:grid-cols-[180px_minmax(0,1fr)_auto_auto]"}`}>
         <label className="text-[10px] font-black uppercase tracking-wide text-slate-500">
           Data da fotografia
           <span className="mt-1 flex h-10 items-center gap-2 rounded-lg border border-slate-200 bg-white px-2.5">
@@ -311,24 +362,28 @@ export const StockBalanceHistoryPanel: React.FC<StockBalanceHistoryPanelProps> =
               className="w-full min-w-0 bg-transparent text-sm font-bold text-slate-700 outline-none" />
           </span>
         </label>
-        <label className="text-[10px] font-black uppercase tracking-wide text-slate-500">
-          Referencia ou descricao
-          <span className="mt-1 flex h-10 items-center gap-2 rounded-lg border border-slate-200 bg-white px-3">
-            <Search className="h-4 w-4 shrink-0 text-slate-400" />
-            <input value={searchInput} onChange={event => setSearchInput(event.target.value)}
-              placeholder="Ex.: 33101G ou parte da descricao"
-              className="w-full min-w-0 bg-transparent text-sm font-semibold text-slate-700 outline-none" />
-          </span>
-        </label>
-        <button type="submit" disabled={loadingRows || loadingLatest}
-          className="inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-slate-900 px-4 text-xs font-bold uppercase tracking-wide text-white disabled:opacity-50">
-          {loadingRows ? <Loader2 className="h-4 w-4 animate-spin" /> : <Search className="h-4 w-4" />}
-          Consultar
-        </button>
-        <button type="button" onClick={() => { setSearchInput(""); setAppliedSearch(""); if (latestSnapshotDate) setSelectedDate(latestSnapshotDate); }}
-          className="inline-flex h-10 items-center justify-center gap-2 rounded-lg border border-slate-200 bg-white px-3 text-xs font-bold text-slate-600">
-          <RefreshCw className="h-3.5 w-3.5" /> Limpar
-        </button>
+        {!enableAdvancedTable && (
+          <>
+            <label className="text-[10px] font-black uppercase tracking-wide text-slate-500">
+              Referencia ou descricao
+              <span className="mt-1 flex h-10 items-center gap-2 rounded-lg border border-slate-200 bg-white px-3">
+                <Search className="h-4 w-4 shrink-0 text-slate-400" />
+                <input value={searchInput} onChange={event => setSearchInput(event.target.value)}
+                  placeholder="Ex.: 33101G ou parte da descricao"
+                  className="w-full min-w-0 bg-transparent text-sm font-semibold text-slate-700 outline-none" />
+              </span>
+            </label>
+            <button type="submit" disabled={loadingRows || loadingLatest}
+              className="inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-slate-900 px-4 text-xs font-bold uppercase tracking-wide text-white disabled:opacity-50">
+              {loadingRows ? <Loader2 className="h-4 w-4 animate-spin" /> : <Search className="h-4 w-4" />}
+              Consultar
+            </button>
+            <button type="button" onClick={() => { setSearchInput(""); setAppliedSearch(""); if (latestSnapshotDate) setSelectedDate(latestSnapshotDate); }}
+              className="inline-flex h-10 items-center justify-center gap-2 rounded-lg border border-slate-200 bg-white px-3 text-xs font-bold text-slate-600">
+              <RefreshCw className="h-3.5 w-3.5" /> Limpar
+            </button>
+          </>
+        )}
       </form>
 
       <div className="grid grid-cols-2 gap-2 p-4 sm:grid-cols-4">
@@ -357,6 +412,23 @@ export const StockBalanceHistoryPanel: React.FC<StockBalanceHistoryPanelProps> =
 
       {error && <div className="mx-4 mb-4 rounded-lg border border-red-200 bg-red-50 p-3 text-xs font-semibold text-red-700">{error}</div>}
 
+      {enableAdvancedTable && (
+        <div className="px-4 pb-4">
+          <AdvancedTableToolbar
+            columns={DAILY_STOCK_HISTORY_TABLE_COLUMNS}
+            filters={tablePreferences.filters}
+            onFiltersChange={tablePreferences.setFilters}
+            visibleColumns={tablePreferences.visibleColumns}
+            onVisibleColumnsChange={tablePreferences.setVisibleColumns}
+            resultCount={rows.length}
+            resultLabel="SKUs"
+            onClearFilters={tablePreferences.resetFilters}
+            hasActiveFilters={tablePreferences.filters.length > 0}
+            onRefresh={() => { void loadSnapshots(selectedDate); }}
+          />
+        </div>
+      )}
+
       {!loadingRows && !error && snapshotRows.length === 0 && (
         <div className="border-t border-dashed border-slate-200 px-5 py-10 text-center">
           <CalendarDays className="mx-auto h-7 w-7 text-slate-300" />
@@ -379,25 +451,29 @@ export const StockBalanceHistoryPanel: React.FC<StockBalanceHistoryPanelProps> =
           <table className="min-w-[850px] w-full text-left text-xs">
             <thead className="bg-slate-50 text-[10px] font-black uppercase tracking-wide text-slate-500">
               <tr>
-                <th className="px-4 py-3">Referencia</th>
-                <th className="px-4 py-3">Descricao</th>
-                <th className="px-4 py-3 text-right">E1</th>
-                <th className="px-4 py-3 text-right">E2</th>
-                <th className="px-4 py-3 text-right">E3</th>
-                <th className="px-4 py-3 text-right">Saldo total</th>
-                <th className="px-4 py-3 text-right">Posicoes</th>
+                <th hidden={!tablePreferences.visibleColumns.includes("reference")} className="px-4 py-3">Referencia</th>
+                <th hidden={!tablePreferences.visibleColumns.includes("description")} className="px-4 py-3">Descricao</th>
+                <th hidden={!tablePreferences.visibleColumns.includes("pieces_e1")} className="px-4 py-3 text-right">E1</th>
+                <th hidden={!tablePreferences.visibleColumns.includes("pieces_e2")} className="px-4 py-3 text-right">E2</th>
+                <th hidden={!tablePreferences.visibleColumns.includes("pieces_e3")} className="px-4 py-3 text-right">E3</th>
+                <th hidden={!tablePreferences.visibleColumns.includes("total_pieces")} className="px-4 py-3 text-right">Saldo total</th>
+                <th hidden={!tablePreferences.visibleColumns.includes("occupied_addresses")} className="px-4 py-3 text-right">Posicoes</th>
+                <th hidden={!tablePreferences.visibleColumns.includes("referenceStatus")} className="px-4 py-3 text-center">Situação da referência</th>
+                <th hidden={!tablePreferences.visibleColumns.includes("capturedAt")} className="px-4 py-3">Capturada em</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
               {rows.map(row => (
                 <tr key={`${row.snapshot_date}:${row.reference}`} className="hover:bg-slate-50">
-                  <td className="whitespace-nowrap px-4 py-3 font-mono font-black text-slate-800">{row.is_unidentified ? "SEM REFERENCIA" : row.reference}</td>
-                  <td className="min-w-[280px] px-4 py-3 font-semibold text-slate-600">{row.description || "-"}</td>
-                  <td className="whitespace-nowrap px-4 py-3 text-right tabular-nums text-slate-600">{formatNumber(row.pieces_e1)}</td>
-                  <td className="whitespace-nowrap px-4 py-3 text-right tabular-nums text-slate-600">{formatNumber(row.pieces_e2)}</td>
-                  <td className="whitespace-nowrap px-4 py-3 text-right tabular-nums text-slate-600">{formatNumber(row.pieces_e3)}</td>
-                  <td className="whitespace-nowrap px-4 py-3 text-right font-black tabular-nums text-blue-800">{formatNumber(row.total_pieces)}</td>
-                  <td className="whitespace-nowrap px-4 py-3 text-right tabular-nums text-slate-500">{formatNumber(row.occupied_addresses)}</td>
+                  <td hidden={!tablePreferences.visibleColumns.includes("reference")} className="whitespace-nowrap px-4 py-3 font-mono font-black text-slate-800">{row.is_unidentified ? "SEM REFERENCIA" : row.reference}</td>
+                  <td hidden={!tablePreferences.visibleColumns.includes("description")} className="min-w-[280px] px-4 py-3 font-semibold text-slate-600">{row.description || "-"}</td>
+                  <td hidden={!tablePreferences.visibleColumns.includes("pieces_e1")} className="whitespace-nowrap px-4 py-3 text-right tabular-nums text-slate-600">{formatNumber(row.pieces_e1)}</td>
+                  <td hidden={!tablePreferences.visibleColumns.includes("pieces_e2")} className="whitespace-nowrap px-4 py-3 text-right tabular-nums text-slate-600">{formatNumber(row.pieces_e2)}</td>
+                  <td hidden={!tablePreferences.visibleColumns.includes("pieces_e3")} className="whitespace-nowrap px-4 py-3 text-right tabular-nums text-slate-600">{formatNumber(row.pieces_e3)}</td>
+                  <td hidden={!tablePreferences.visibleColumns.includes("total_pieces")} className="whitespace-nowrap px-4 py-3 text-right font-black tabular-nums text-blue-800">{formatNumber(row.total_pieces)}</td>
+                  <td hidden={!tablePreferences.visibleColumns.includes("occupied_addresses")} className="whitespace-nowrap px-4 py-3 text-right tabular-nums text-slate-500">{formatNumber(row.occupied_addresses)}</td>
+                  <td hidden={!tablePreferences.visibleColumns.includes("referenceStatus")} className="whitespace-nowrap px-4 py-3 text-center text-[10px] font-bold text-slate-500">{row.is_unidentified ? "Sem referência" : "Identificada"}</td>
+                  <td hidden={!tablePreferences.visibleColumns.includes("capturedAt")} className="whitespace-nowrap px-4 py-3 text-[10px] text-slate-500">{formatTimestamp(row.created_at)}</td>
                 </tr>
               ))}
             </tbody>

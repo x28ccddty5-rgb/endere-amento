@@ -90,7 +90,7 @@ test('every App report export requires the global grant and its module scope bef
   }
 });
 
-test('stock search exports use one fixed 12-field projection and require only the search/export grants', () => {
+test('stock search exports honor visible business columns and require only the search/export grants', () => {
   const app = read('src/App.tsx');
   for (const handler of ['handleExportarEnderecamento', 'handleExportarEnderecamentoPDF']) {
     const start = app.indexOf(`const ${handler} =`);
@@ -104,6 +104,10 @@ test('stock search exports use one fixed 12-field projection and require only th
   assert.match(projection, /Ultimo_Responsavel/);
   assert.match(projection, /Observacao/);
   assert.match(projection, /identificador técnico do banco/);
+  assert.match(projection, /visibleColumnKeys/);
+  assert.match(projection, /showStockDetails/);
+  assert.match(projection, /showSlotMetadata/);
+  assert.match(projection, /getStockSearchExportColumns/);
   assert.doesNotMatch(projection, /includeStockDetails|ID:/);
 });
 

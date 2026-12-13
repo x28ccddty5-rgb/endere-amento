@@ -4,7 +4,10 @@ import {
   createStockSearchSpreadsheetRow,
   createStockSearchPdfRow,
   getStockSearchPdfHeaders,
+  getStockSearchExportColumns,
 } from '../src/lib/stockSearchExportProjection.ts';
+import { applyAdvancedTableFilters } from '../src/lib/advancedTableModel.ts';
+import { STOCK_SEARCH_TABLE_COLUMNS } from '../src/lib/advancedTableColumns.ts';
 
 const slot = {
   id: '2-19-B1::ITEM::12345G::outra',
@@ -58,4 +61,59 @@ test('PDF and XLSX expose the same 12 operational fields in the same logical ord
 test('restriction label preserves the operational rule for warehouse 12', () => {
   assert.equal(createStockSearchSpreadsheetRow({ ...slot, galpao: '12', restricao: 'nenhuma' }).Restricao, 'autorizacao');
   assert.equal(createStockSearchPdfRow({ ...slot, galpao: '12', restricao: 'nenhuma' })[10], 'autorizacao');
+});
+
+
+test('XLSX and PDF exports use only the visible columns in the same order as the table', () => {
+  const options = {
+    visibleColumnKeys: ['estoque', 'modulo', 'referencia', 'saldo'],
+    showStockDetails: true,
+    showSlotMetadata: false,
+  };
+  const spreadsheetRow = createStockSearchSpreadsheetRow(slot, options);
+  const pdfHeaders = getStockSearchPdfHeaders(options);
+  const pdfRow = createStockSearchPdfRow(slot, options);
+
+  assert.deepEqual(Object.keys(spreadsheetRow), [
+    'Estoque', 'Modulo_Rua', 'Referencia_SKU', 'Saldo_Pecas',
+  ]);
+  assert.deepEqual(pdfHeaders, ['Estoque', 'Módulo/Rua', 'SKU', 'Saldo']);
+  assert.equal(pdfRow.length, pdfHeaders.length);
+  assert.deepEqual(getStockSearchExportColumns(options).map(column => column.key), [
+    'estoque', 'modulo', 'referencia', 'saldo',
+  ]);
+});
+
+test('exported rows remain the same filtered subset used by the Pesquisa de Estoque model', () => {
+  const secondSlot = { ...slot, id: '2-20-A1::ITEM::999G::outra', referencia: '999G', modulo: '20' };
+  const filters = [{ id: 'sku-filter', columnKey: 'referencia', operator: 'equals', value: '12345G' }];
+  const filteredRows = applyAdvancedTableFilters(
+    [slot, secondSlot],
+    filters,
+    STOCK_SEARCH_TABLE_COLUMNS,
+    (row, key) => row[key],
+  );
+  const options = {
+    visibleColumnKeys: ['referencia', 'saldo'],
+    showStockDetails: true,
+    showSlotMetadata: false,
+  };
+
+  assert.equal(filteredRows.length, 1);
+  assert.equal(filteredRows[0].referencia, '12345G');
+  const spreadsheetRows = filteredRows.map(row => createStockSearchSpreadsheetRow(row, options));
+  const pdfRows = filteredRows.map(row => createStockSearchPdfRow(row, options));
+  assert.deepEqual(spreadsheetRows, [{ Referencia_SKU: '12345G', Saldo_Pecas: 250 }]);
+  assert.deepEqual(pdfRows, [['12345G', '250']]);
+});
+
+test('role visibility gates prevent metadata and stock-detail fields from entering exports', () => {
+  const options = {
+    visibleColumnKeys: ['estoque', 'galpao', 'modulo', 'restricao', 'descricao', 'saldo', 'dataChacote', 'ultimaMov'],
+    showStockDetails: false,
+    showSlotMetadata: false,
+  };
+  assert.deepEqual(Object.keys(createStockSearchSpreadsheetRow(slot, options)), [
+    'Estoque', 'Modulo_Rua', 'Descricao_Produto',
+  ]);
 });

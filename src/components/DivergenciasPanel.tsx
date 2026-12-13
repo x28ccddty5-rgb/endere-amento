@@ -1,9 +1,17 @@
 import React, { useRef, useState } from "react";
 import jsPDF from "jspdf";
 import autoTable from "jspdf-autotable";
-import { Divergencia, WarehouseSlot } from "../types";
+import { Divergencia, Galpao, Restricao, WarehouseSlot } from "../types";
+import { getE1DivergenceSku, groupDivergences, type GroupedDivergence } from "../lib/divergenceGrouping";
+import { getAuxiliarySlotIdentity, getSlotIdentityMismatch } from "../data/mockStorage";
+import type { E1SkuCorrectionMetadata } from "../lib/e1SkuDivergenceCorrection";
 import { AlertOctagon, Printer, FileSpreadsheet, Lock, Sparkles, Check, Trash2 } from "lucide-react";
 import { canExecuteOperations, isReadOnlyRole } from "../constants/permissions";
+
+const normalizeModuleKey = (value: unknown): string => {
+  const raw = String(value ?? "").trim().toUpperCase().replace(/^[RM]/, "");
+  return /^\d+$/.test(raw) ? String(Number(raw)) : raw;
+};
 
 interface DivergenciasPanelProps {
   divergencias: Divergencia[];
@@ -13,11 +21,26 @@ interface DivergenciasPanelProps {
   launchDate: string;
   onResolveDivergencia: (
     divergence: Divergencia,
-    action: "zerar",
+    action: "sobrescrever" | "zerar",
+    observacao: string
+  ) => Promise<boolean>;
+  onResolveE1SkuDivergencia: (
+    divergence: Divergencia,
+    sku: string,
+    physicalBalance: number,
+    physicalCountConfirmed: boolean,
+    metadataForNewSlot: E1SkuCorrectionMetadata | undefined,
+    observacao: string
+  ) => Promise<boolean>;
+  onReclassifyAuxiliaryIdentity: (
+    slot: WarehouseSlot,
+    targetGalpao: Galpao,
+    targetRestricao: Restricao,
     observacao: string
   ) => Promise<boolean>;
   hasAccess: (level: "administrador" | "operador" | "consulta") => boolean;
   canResolveDivergences?: boolean;
+  canReclassifyIdentity?: boolean;
   canExportReports?: boolean;
   requestReportExportPermission?: () => Promise<boolean>;
 }
@@ -29,16 +52,30 @@ export const DivergenciasPanel: React.FC<DivergenciasPanelProps> = ({
   operator,
   launchDate,
   onResolveDivergencia,
+  onResolveE1SkuDivergencia,
+  onReclassifyAuxiliaryIdentity,
   hasAccess,
   canResolveDivergences,
+  canReclassifyIdentity,
   canExportReports = true,
   requestReportExportPermission,
 }) => {
   const isReadOnly = isReadOnlyRole(currentUser?.role);
   const canResolveDivergencia = canResolveDivergences ?? canExecuteOperations(currentUser?.role);
+  const canReclassifyIdentidade = canReclassifyIdentity ?? canResolveDivergencia;
   
   const [selectedDivergenciaId, setSelectedDivergenciaId] = useState<string | null>(null);
   const [resolveObservacao, setResolveObservacao] = useState<string>("");
+  const [e1SkuInput, setE1SkuInput] = useState("");
+  const [e1PhysicalBalanceInput, setE1PhysicalBalanceInput] = useState("");
+  const [e1PhysicalCountConfirmed, setE1PhysicalCountConfirmed] = useState(false);
+  const [e1NewGalpao, setE1NewGalpao] = useState<Galpao>("3");
+  const [e1NewRestricao, setE1NewRestricao] = useState<Restricao>("nenhuma");
+  const [e1NewChacote, setE1NewChacote] = useState("");
+  const [reclassSlotId, setReclassSlotId] = useState<string | null>(null);
+  const [reclassGalpao, setReclassGalpao] = useState<Galpao>("12");
+  const [reclassRestricao, setReclassRestricao] = useState<Restricao>("autorizacao");
+  const [reclassObservacao, setReclassObservacao] = useState("");
   const [resolvingCorrection, setResolvingCorrection] = useState(false);
   const resolutionInFlightRef = useRef(false);
 
@@ -52,47 +89,52 @@ export const DivergenciasPanel: React.FC<DivergenciasPanelProps> = ({
     ? divergencias.filter(d => d.status === "Aberta")
     : divergencias;
 
-  const groupedDivergenciasMap = displayedDivergencias.reduce(
-    (
-      acc: Record<string, Divergencia & { qtdDivergencias: number }>,
-      d
-    ) => {
-      const key = `${d.estoque}-${d.modulo}-${d.posicao}`;
+  const groupedDivergencias: GroupedDivergence[] = groupDivergences(displayedDivergencias);
+  const identityMismatchSlots = slots.filter(slot => {
+    if (!slot.id.includes("::ITEM::")) return false;
+    const mismatch = getSlotIdentityMismatch(slot);
+    return Boolean(mismatch && mismatch.toLowerCase().includes("restrição armazenada"));
+  });
 
-      if (!acc[key]) {
-        acc[key] = {
-          ...d,
-          qtdDivergencias: 1,
-        };
-      } else {
-        acc[key].qtdDivergencias += 1;
-      }
-
-      return acc;
-    },
-    {}
-  );
-
-  const groupedDivergencias: Array<Divergencia & { qtdDivergencias: number }> =
-    Object.keys(groupedDivergenciasMap)
-      .map(key => groupedDivergenciasMap[key])
-      .sort((a, b) => {
-  const estoqueA = Number(String(a.estoque).replace(/\D/g, ""));
-  const estoqueB = Number(String(b.estoque).replace(/\D/g, ""));
-
-  if (estoqueA !== estoqueB) {
-    return estoqueA - estoqueB;
-  }
-
-  const moduloA = Number(String(a.modulo).replace(/\D/g, ""));
-  const moduloB = Number(String(b.modulo).replace(/\D/g, ""));
-
-  return moduloA - moduloB;
-});
-  
   const openCorrectionDialog = (d: Divergencia) => {
     setSelectedDivergenciaId(d.id);
     setResolveObservacao("");
+    if (String(d.estoque).replace(/^E/i, "") === "1") {
+      const sku = getE1DivergenceSku(d) ?? "";
+      setE1SkuInput(sku);
+      // A quantidade física deve ser digitada após a conferência; não pré-preencher
+      // com o saldo lógico para evitar uma confirmação acidental sem contagem.
+      setE1PhysicalBalanceInput("");
+      setE1PhysicalCountConfirmed(false);
+      setE1NewGalpao("3");
+      setE1NewRestricao("nenhuma");
+      setE1NewChacote("");
+    }
+  };
+
+  const openReclassification = (slot: WarehouseSlot) => {
+    setReclassSlotId(slot.id);
+    setReclassGalpao((slot.galpao === "12" ? "12" : "3") as Galpao);
+    setReclassRestricao((slot.restricao || "autorizacao") as Restricao);
+    setReclassObservacao("");
+  };
+
+  const handleReclassification = async () => {
+    if (!canReclassifyIdentidade || isReadOnly || resolvingCorrection || resolutionInFlightRef.current) return;
+    const slot = slots.find(item => item.id === reclassSlotId);
+    if (!slot) {
+      alert("O registro mudou ou não está mais disponível. Atualize a tela antes de reclassificar.");
+      return;
+    }
+    resolutionInFlightRef.current = true;
+    setResolvingCorrection(true);
+    try {
+      const saved = await onReclassifyAuxiliaryIdentity(slot, reclassGalpao, reclassRestricao, reclassObservacao.trim());
+      if (saved) setReclassSlotId(null);
+    } finally {
+      resolutionInFlightRef.current = false;
+      setResolvingCorrection(false);
+    }
   };
 
   const handleResolveDivergencia = async () => {
@@ -112,10 +154,26 @@ export const DivergenciasPanel: React.FC<DivergenciasPanelProps> = ({
     resolutionInFlightRef.current = true;
     setResolvingCorrection(true);
     try {
-      // Desktop and mobile must share the same physical reconciliation algorithm,
-      // movement-history semantics, and atomic transaction.
-      const saved = await onResolveDivergencia(div, "zerar", resolveObservacao.trim());
-
+      let saved = false;
+      if (String(div.estoque).replace(/^E/i, "") === "1") {
+        const balance = Number(e1PhysicalBalanceInput);
+        if (!/^\d+$/.test(e1PhysicalBalanceInput.trim()) || !Number.isSafeInteger(balance) || balance < 0) {
+          alert("Informe o saldo físico contado em peças inteiras, incluindo zero.");
+          return;
+        }
+        if (!e1PhysicalCountConfirmed) {
+          alert("Confirme que a contagem física deste SKU foi realizada.");
+          return;
+        }
+        const sku = e1SkuInput.trim().toUpperCase();
+        const hasExistingSku = slots.some(slot => slot.estoque === "1" && slot.modulo === div.modulo && slot.referencia.toUpperCase() === sku);
+        const metadataForNewSlot = balance > 0 && !hasExistingSku
+          ? { galpao: e1NewGalpao, restricao: e1NewRestricao, dataChacote: e1NewChacote.trim() } as E1SkuCorrectionMetadata
+          : undefined;
+        saved = await onResolveE1SkuDivergencia(div, sku, balance, e1PhysicalCountConfirmed, metadataForNewSlot, resolveObservacao.trim());
+      } else {
+        saved = await onResolveDivergencia(div, "zerar", resolveObservacao.trim());
+      }
       if (saved) setSelectedDivergenciaId(null);
     } finally {
       resolutionInFlightRef.current = false;
@@ -226,7 +284,7 @@ export const DivergenciasPanel: React.FC<DivergenciasPanelProps> = ({
       ]],
       body: groupedDivergencias.map((d: any) => [
         d.id, d.dataDivergencia, d.tipoDivergencia, d.estoque, d.modulo,
-        d.posicao || "-", d.qtdDivergencias, d.refAtual || "-", d.refNova || "-",
+        String(d.estoque).replace(/^E/i, "") === "1" ? (d.groupSku || "SKU não identificado") : (d.posicao || "-"), d.qtdDivergencias, d.refAtual || "-", d.refNova || "-",
         Number(d.movimentacao || 0).toLocaleString("pt-BR"), d.responsavel, d.status
       ]),
       styles: { font: "helvetica", fontSize: 7, cellPadding: 2, overflow: "linebreak", textColor: [51, 65, 85] },
@@ -390,6 +448,37 @@ const tempoMedio =
           </div>
         </div>
 
+        {identityMismatchSlots.length > 0 && (
+          <section className="mb-5 rounded-xl border border-amber-200 bg-amber-50/70 p-4 no-print">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h4 className="text-xs font-black uppercase tracking-wide text-amber-900">Identidades de endereço inconsistentes</h4>
+                <p className="mt-1 text-[11px] text-amber-800">Itens com SKU/restrição incompatíveis com o sufixo do ID. Eles são exibidos mesmo sem divergência aberta.</p>
+              </div>
+              <span className="rounded-full bg-amber-100 px-3 py-1 text-[10px] font-black text-amber-900">{identityMismatchSlots.length} registro(s)</span>
+            </div>
+            <div className="mt-3 space-y-2">
+              {identityMismatchSlots.map(slot => {
+                const identity = getAuxiliarySlotIdentity(slot.id);
+                return (
+                  <div key={slot.id} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-200 bg-white p-3">
+                    <div className="min-w-[220px] flex-1 text-[11px]">
+                      <div className="font-black text-slate-800">E{slot.estoque} / M{slot.modulo} / {slot.posicao} • SKU {slot.referencia}</div>
+                      <div className="mt-1 text-amber-800">ID: {identity?.restricao ?? "inválida"} • Restrição salva: {slot.restricao}</div>
+                      <div className="mt-1 text-slate-500">Saldo preservado: {Number(slot.saldo).toLocaleString("pt-BR")} peças • Galpão {slot.galpao}</div>
+                    </div>
+                    {canReclassifyIdentidade && (
+                      <button type="button" disabled={isReadOnly} onClick={() => !isReadOnly && openReclassification(slot)} className="rounded-lg bg-amber-700 px-3 py-2 text-[10px] font-black uppercase text-white disabled:opacity-40">
+                        Reclassificar identidade
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+        )}
+
         {/* STATS AREA */}
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 mb-4">
           <div className="bg-red-50 border border-red-200 p-4 rounded-xl text-center">
@@ -432,7 +521,7 @@ const tempoMedio =
                 <th className="py-3 px-3">Motivo Crítico</th>
                 <th className="py-3 px-3 font-mono">Estoque</th>
                 <th className="py-3 px-3">Módulo / Rua</th>
-                <th className="py-3 px-3">Posição</th>
+                <th className="py-3 px-3">Posição / SKU E1</th>
                 <th className="py-3 px-3 text-center">Qtd. Div.</th>
                 <th className="py-3 px-3 font-mono text-center">SKU Conflitante</th>
                 <th className="py-3 px-3 font-mono text-center">SKU Corrigido</th>
@@ -453,7 +542,7 @@ const tempoMedio =
                     <td className="py-3 px-3 font-bold text-red-700 max-w-[160px] leading-snug">{d.tipoDivergencia}</td>
                     <td className="py-3 px-3 font-black text-slate-800">{d.estoque.replace("E", "")}</td>
                     <td className="py-3 px-3 font-bold font-mono text-slate-800">{d.modulo.replace(/^[RM]/i, "")}</td>
-                    <td className="py-3 px-3 text-slate-700 font-bold font-mono">{d.posicao || "—"}</td>
+                    <td className="py-3 px-3 text-slate-700 font-bold font-mono">{String(d.estoque).replace(/^E/i, "") === "1" ? (d.groupSku ? `SKU ${d.groupSku}` : "SKU não identificado") : (d.posicao || "—")}</td>
                     <td className="py-3 px-3 text-center">
                       <span className={`px-2 py-1 rounded-full text-[10px] font-black ${
                         d.qtdDivergencias > 1
@@ -541,12 +630,14 @@ const tempoMedio =
                 const div = divergencias.find(d => d.id === selectedDivergenciaId);
                 if (!div) return null;
             
-            const qtdCorrigidas = divergencias.filter(
-              x =>
-                x.status === "Aberta" &&
-                x.estoque === div.estoque &&
-                x.modulo === div.modulo &&
-                x.posicao === div.posicao
+            const selectedSku = String(div.estoque).replace(/^E/i, "") === "1" ? getE1DivergenceSku(div) : null;
+            const qtdCorrigidas = divergencias.filter(x =>
+              x.status === "Aberta" &&
+              x.estoque === div.estoque &&
+              x.modulo === div.modulo &&
+              (String(div.estoque).replace(/^E/i, "") === "1"
+                ? selectedSku !== null && getE1DivergenceSku(x) === selectedSku
+                : x.posicao === div.posicao)
             ).length;
             
                 return (
@@ -558,11 +649,11 @@ const tempoMedio =
 
                     <div className="bg-red-50 border border-red-200 rounded-lg p-2">
                         <span className="text-red-700 font-black text-[11px]">
-                          {qtdCorrigidas} divergência(s) aberta(s) nesta posição
+                          {qtdCorrigidas} divergência(s) aberta(s) {String(div.estoque).replace(/^E/i, "") === "1" ? "para este SKU" : "nesta posição"}
                         </span>
                       
                         <div className="text-[10px] text-red-600 mt-1">
-                          Ao corrigir este endereço, todas as divergências desta posição serão encerradas automaticamente.
+                          Ao confirmar, somente as divergências identificadas para este escopo serão encerradas: SKU/módulo no E1 ou endereço físico no E2/E3.
                         </div>
                       </div>
                     
@@ -579,14 +670,60 @@ const tempoMedio =
 
               <div className="space-y-3 font-sans">
                 
-                <div className="rounded-lg border border-amber-200 bg-amber-50 p-3">
-                  <strong className="block text-[11px] font-black uppercase text-amber-900">Zerar endereço (vaga limpa)</strong>
-                  <p className="mt-1 text-[10px] font-medium leading-relaxed text-amber-800">
-                    Confirme somente depois de verificar fisicamente que a posição está vazia. A operação registra as saídas dos saldos cadastrados,
-                    mantém a linha-base com saldo zero, remove auxiliares da posição e encerra as divergências ainda abertas desse endereço.
-                    Depois, faça a entrada correta do item pelo fluxo normal.
-                  </p>
-                </div>
+                {(() => {
+                  const selected = divergencias.find(item => item.id === selectedDivergenciaId);
+                  if (selected && String(selected.estoque).replace(/^E/i, "") === "1") {
+                    const skuIdentificado = getE1DivergenceSku(selected);
+                    const current = skuIdentificado ? slots.find(slot => slot.estoque === "1" && normalizeModuleKey(slot.modulo) === normalizeModuleKey(selected.modulo) && slot.referencia.toUpperCase() === skuIdentificado) : undefined;
+                    const isNewPositive = Number(e1PhysicalBalanceInput) > 0 && !current;
+                    return (
+                      <div className="space-y-3 rounded-lg border border-blue-200 bg-blue-50 p-3">
+                        <strong className="block text-[11px] font-black uppercase text-blue-900">Correção física E1 por SKU</strong>
+                        <p className="text-[10px] leading-relaxed text-blue-800">Informe a quantidade física contada deste SKU no módulo. Os demais itens da rua não serão alterados.</p>
+                        {skuIdentificado ? (
+                          <div>
+                            <label className="mb-1 block text-[9px] font-black uppercase text-slate-500">SKU identificado</label>
+                            <input value={skuIdentificado} readOnly disabled className="w-full rounded border border-slate-300 bg-slate-100 p-2 text-xs font-bold" />
+                          </div>
+                        ) : (
+                          <p className="rounded border border-amber-300 bg-amber-50 p-2 text-[10px] font-bold text-amber-900">Não foi possível identificar um único SKU a partir do registro. A correção fica bloqueada para evitar ajustar o item errado. Solicite análise manual.</p>
+                        )}
+                        <div>
+                          <label className="mb-1 block text-[9px] font-black uppercase text-slate-500">Saldo físico contado (peças)</label>
+                          <input type="number" min="0" step="1" value={e1PhysicalBalanceInput} onChange={event => { setE1PhysicalBalanceInput(event.target.value); setE1PhysicalCountConfirmed(false); }} disabled={resolvingCorrection} className="w-full rounded border border-slate-300 bg-white p-2 text-xs font-bold" />
+                        </div>
+                        <label className="flex items-start gap-2 rounded border border-blue-200 bg-white p-2 text-[10px] font-bold text-blue-900">
+                          <input type="checkbox" checked={e1PhysicalCountConfirmed} onChange={event => setE1PhysicalCountConfirmed(event.target.checked)} disabled={resolvingCorrection || !/^\d+$/.test(e1PhysicalBalanceInput.trim())} className="mt-0.5" />
+                          Confirmo que realizei a contagem física deste SKU neste módulo.
+                        </label>
+                        {current && <p className="text-[10px] text-blue-800">Saldo atual no sistema: <strong>{current.saldo.toLocaleString("pt-BR")} peças</strong>{/^\d+$/.test(e1PhysicalBalanceInput.trim()) ? <>. Diferença prevista: <strong>{(Number(e1PhysicalBalanceInput) - current.saldo).toLocaleString("pt-BR")} peças</strong>.</> : ". Informe a contagem física para calcular a diferença."}</p>}
+                        {isNewPositive && (
+                          <div className="grid grid-cols-2 gap-2 rounded-lg border border-blue-100 bg-white p-2">
+                            <label className="text-[9px] font-bold text-slate-600">Galpão
+                              <select value={e1NewGalpao} onChange={event => { const value=event.target.value as Galpao; setE1NewGalpao(value); if (value === "12") setE1NewRestricao("autorizacao"); }} className="mt-1 w-full rounded border border-slate-300 p-2 text-xs"><option value="3">3</option><option value="12">12</option></select>
+                            </label>
+                            <label className="text-[9px] font-bold text-slate-600">Restrição
+                              <select value={e1NewRestricao} onChange={event => setE1NewRestricao(event.target.value as Restricao)} className="mt-1 w-full rounded border border-slate-300 p-2 text-xs"><option value="nenhuma">Nenhuma</option><option value="teste">Teste</option><option value="autorizacao">Autorização</option><option value="outra">Outra</option></select>
+                            </label>
+                            <label className="col-span-2 text-[9px] font-bold text-slate-600">Data Chacote
+                              <input value={e1NewChacote} onChange={event => setE1NewChacote(event.target.value)} placeholder="DD/MM/AAAA ou NT" className="mt-1 w-full rounded border border-slate-300 p-2 text-xs" />
+                            </label>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  }
+                  return (
+                    <div className="rounded-lg border border-amber-200 bg-amber-50 p-3">
+                      <strong className="block text-[11px] font-black uppercase text-amber-900">Zerar endereço (vaga limpa)</strong>
+                      <p className="mt-1 text-[10px] font-medium leading-relaxed text-amber-800">
+                        Confirme somente depois de verificar fisicamente que a posição está vazia. A operação registra as saídas dos saldos cadastrados,
+                        mantém a linha-base com saldo zero, remove auxiliares da posição e encerra as divergências ainda abertas desse endereço.
+                        Depois, faça a entrada correta do item pelo fluxo normal.
+                      </p>
+                    </div>
+                  );
+                })()}
 
                 <div>
                   <label className="text-[10px] font-black text-slate-500 uppercase block mb-1">OBSERVAÇÃO (OPCIONAL)</label>
@@ -604,11 +741,15 @@ const tempoMedio =
               <div className="flex gap-2 pt-3">
                 <button
                   type="button"
-                  disabled={isReadOnly || resolvingCorrection}
+                  disabled={isReadOnly || resolvingCorrection || (() => {
+                    const selected = divergencias.find(item => item.id === selectedDivergenciaId);
+                    return Boolean(selected && String(selected.estoque).replace(/^E/i, "") === "1" &&
+                      (getE1DivergenceSku(selected) === null || !/^\d+$/.test(e1PhysicalBalanceInput.trim()) || !e1PhysicalCountConfirmed));
+                  })()}
                   onClick={() => !isReadOnly && !resolvingCorrection && handleResolveDivergencia()}
                   className="flex-1 bg-red-600 hover:bg-red-700 text-white rounded-lg py-2.5 text-xs font-bold transition shadow cursor-pointer uppercase text-center"
                 >
-                  {resolvingCorrection ? "Salvando..." : "Zerar endereço"}
+                  {resolvingCorrection ? "Salvando..." : (String(divergencias.find(item => item.id === selectedDivergenciaId)?.estoque ?? "").replace(/^E/i, "") === "1" ? "Confirmar correção E1" : "Zerar endereço")}
                 </button>
                 <button
                   type="button"
@@ -623,6 +764,44 @@ const tempoMedio =
             </div>
           </div>
         )}
+
+        {reclassSlotId && (() => {
+          const slot = slots.find(item => item.id === reclassSlotId);
+          const identity = slot ? getAuxiliarySlotIdentity(slot.id) : null;
+          if (!slot || !identity) return null;
+          return (
+            <div className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-900/60 p-4 no-print">
+              <div className="w-full max-w-lg space-y-4 rounded-xl border border-slate-200 bg-white p-5 shadow-2xl">
+                <div className="flex items-start justify-between gap-3">
+                  <div><span className="text-[10px] font-bold uppercase tracking-wide text-amber-700">Auditoria de identidade</span><h4 className="text-base font-black text-slate-900">Reclassificar item auxiliar</h4></div>
+                  <button type="button" disabled={resolvingCorrection} onClick={() => setReclassSlotId(null)} className="text-slate-400">✕</button>
+                </div>
+                <div className="rounded-lg bg-slate-50 p-3 text-[11px] space-y-1">
+                  <div><strong>Endereço:</strong> E{slot.estoque} / M{slot.modulo} / {slot.posicao}</div>
+                  <div><strong>SKU:</strong> {slot.referencia} • <strong>Saldo:</strong> {slot.saldo.toLocaleString("pt-BR")} peças</div>
+                  <div className="break-all"><strong>ID antigo:</strong> {slot.id}</div>
+                  <div><strong>Restrição no ID:</strong> {identity.restricao} • <strong>Restrição gravada:</strong> {slot.restricao}</div>
+                </div>
+                <div className="grid grid-cols-2 gap-3">
+                  <label className="text-[10px] font-bold text-slate-600">Galpão
+                    <select value={reclassGalpao} onChange={event => { const value=event.target.value as Galpao; setReclassGalpao(value); if(value==="12") setReclassRestricao("autorizacao"); }} className="mt-1 w-full rounded border border-slate-300 p-2 text-xs"><option value="3">3</option><option value="12">12</option></select>
+                  </label>
+                  <label className="text-[10px] font-bold text-slate-600">Restrição correta
+                    <select value={reclassRestricao} onChange={event => setReclassRestricao(event.target.value as Restricao)} className="mt-1 w-full rounded border border-slate-300 p-2 text-xs"><option value="nenhuma">Nenhuma</option><option value="teste">Teste</option><option value="autorizacao">Autorização</option><option value="outra">Outra</option></select>
+                  </label>
+                </div>
+                <label className="block text-[10px] font-bold text-slate-600">Observação da reclassificação
+                  <textarea rows={2} value={reclassObservacao} onChange={event => setReclassObservacao(event.target.value)} className="mt-1 w-full rounded border border-slate-300 p-2 text-xs" placeholder="Ex.: classificação confirmada no Galpão 12" />
+                </label>
+                <p className="text-[10px] leading-relaxed text-amber-800">A quantidade e o histórico anterior serão preservados. O sistema registrará o ID anterior e o novo ID em uma operação atômica.</p>
+                <div className="flex gap-2">
+                  <button type="button" disabled={resolvingCorrection} onClick={() => setReclassSlotId(null)} className="flex-1 rounded-lg bg-slate-100 py-2 text-xs font-bold text-slate-700">Cancelar</button>
+                  <button type="button" disabled={resolvingCorrection} onClick={() => void handleReclassification()} className="flex-1 rounded-lg bg-amber-700 py-2 text-xs font-bold text-white">{resolvingCorrection ? "Salvando..." : "Confirmar reclassificação"}</button>
+                </div>
+              </div>
+            </div>
+          );
+        })()}
 
       </div>
 

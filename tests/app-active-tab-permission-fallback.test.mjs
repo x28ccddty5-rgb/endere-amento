@@ -14,9 +14,11 @@ test('desktop redirects away from a tab denied to the newly authenticated profil
 
 test('desktop permission fallback hook runs before the unauthenticated login return', async () => {
   const app = await readFile(resolve('src/App.tsx'), 'utf8');
-  const loginGuardIndex = app.indexOf('// --- LOCK SCREEN CONDITIONAL RENDERING ON NOT LOGGED IN ---');
-  const tabResolverIndex = app.indexOf('const canAccessTab = (tab: string): boolean => {');
-  const fallbackHookIndex = app.indexOf('useEffect(() => {\n    if (!currentUser) return;\n    if (permissionEnforcementEnabled && permissionContextStatus !== "ready") return;');
+  const normalizedApp = app.replace(/\r\n/g, '\n');
+
+  const loginGuardIndex = normalizedApp.indexOf('// --- LOCK SCREEN CONDITIONAL RENDERING ON NOT LOGGED IN ---');
+  const tabResolverIndex = normalizedApp.indexOf('const canAccessTab = (tab: string): boolean => {');
+  const fallbackHookIndex = normalizedApp.indexOf('useEffect(() => {\n    if (!currentUser) return;\n    if (permissionEnforcementEnabled && permissionContextStatus !== "ready") return;');
 
   assert.notEqual(loginGuardIndex, -1, 'login guard must exist');
   assert.notEqual(tabResolverIndex, -1, 'tab permission resolver must exist');
@@ -24,7 +26,7 @@ test('desktop permission fallback hook runs before the unauthenticated login ret
   assert.ok(tabResolverIndex < fallbackHookIndex, 'tab resolver must be defined before the fallback hook');
   assert.ok(fallbackHookIndex < loginGuardIndex, 'all hooks must run before the conditional login return');
   assert.doesNotMatch(
-    app.slice(loginGuardIndex),
+    normalizedApp.slice(loginGuardIndex),
     /\buse(?:State|Effect|Memo|Ref)\s*\(/,
     'no React hook may appear after the unauthenticated early return',
   );
