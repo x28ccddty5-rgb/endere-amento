@@ -457,17 +457,6 @@ export const WarehouseLayoutPanel: React.FC<WarehouseLayoutPanelProps> = ({
         : total;
     }, 0);
 
-  if (!admin) {
-    return (
-      <div className="rounded-xl border border-red-200 bg-red-50 p-6">
-        <p className="text-sm font-black text-red-700 uppercase">Acesso restrito</p>
-        <p className="mt-1 text-xs font-semibold text-red-600">
-          Somente usuários Administrador podem configurar a estrutura física do estoque.
-        </p>
-      </div>
-    );
-  }
-
   const isE1 = selectedEstoque === "1";
 
   const totalConfigured = isE1

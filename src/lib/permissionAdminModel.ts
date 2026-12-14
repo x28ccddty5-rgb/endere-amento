@@ -294,3 +294,63 @@ export function applyUserOverrideChanges(
 export function isConfigurableRole(role: string): role is ConfigurableRole {
   return CONFIGURABLE_ROLES.includes(role as ConfigurableRole);
 }
+
+const DRAFT_PERMISSION_DEPENDENCIES: Partial<Record<PermissionKey, readonly PermissionKey[]>> = {
+  "dashboard.view": ["stock.search"],
+  "stock.launch.view": ["stock.search"],
+  "stock.launch.create": ["stock.search", "divergences.view"],
+  "stock.transfer.create": ["stock.search", "divergences.view"],
+  "stock.batch.process": ["stock.search", "divergences.view"],
+  "stock.physical_correction": ["stock.search", "divergences.view"],
+  "divergences.view": ["stock.search"],
+  "divergences.resolve": ["stock.search", "divergences.view"],
+  "products.view": ["stock.search"],
+  "products.create": ["stock.search"],
+  "products.edit": ["stock.search"],
+  "map.view": ["stock.search"],
+  "map.metadata.edit": ["stock.search"],
+  "warehouse.layout.view": ["stock.search"],
+  "consultor.use": ["stock.search"],
+};
+
+/**
+ * Resolve the effective permission shown in the individual-user draft.
+ * Uses the live role matrix plus draft overrides and mirrors backend dependencies.
+ */
+export function canUseDraftPermission(
+  role: ActiveAppRole,
+  key: PermissionKey,
+  basePermissions: PermissionValueMap,
+  overrides: Partial<Record<PermissionKey, PermissionOverride>>,
+): boolean {
+  if (role === "administrador") return true;
+
+  const resolve = (permissionKey: PermissionKey, activePath: ReadonlySet<PermissionKey>): boolean => {
+    if (activePath.has(permissionKey)) return false;
+    const definition = PERMISSION_CATALOG.find((item) => item.key === permissionKey);
+    if (!definition) return false;
+    if (!definition.userOverrideAllowed) return false;
+
+    const decision = overrides[permissionKey] ?? "inherit";
+    let directlyAllowed = false;
+    if (decision === "allow") {
+      if (!definition.userOverrideAllowed) return false;
+      directlyAllowed = true;
+    } else if (decision === "deny") {
+      directlyAllowed = false;
+    } else if (decision === "inherit") {
+      directlyAllowed = basePermissions[permissionKey] === true;
+    } else {
+      return false;
+    }
+    if (!directlyAllowed) return false;
+
+    const nextPath = new Set(activePath);
+    nextPath.add(permissionKey);
+    return (DRAFT_PERMISSION_DEPENDENCIES[permissionKey] ?? []).every((dependency) =>
+      resolve(dependency, nextPath),
+    );
+  };
+
+  return resolve(key, new Set());
+}

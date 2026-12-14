@@ -8806,6 +8806,12 @@ if (refRaw) {
           positions: warehousePositions,
           productsList,
           currentUser,
+          canView: permissionEnforcementEnabled
+            ? canUseAppPermissionForUi("warehouse.layout.view")
+            : Boolean(currentUser && isAdmin(currentUser.role)),
+          canManage: permissionEnforcementEnabled
+            ? canUseAppPermissionForUi("warehouse.layout.manage")
+            : Boolean(currentUser && isAdmin(currentUser.role)),
           loading: warehouseLayoutLoading || warehousePositionsLoading,
           saving: warehouseLayoutSaving || warehousePositionsSaving,
           loadError: warehouseLayoutError || warehousePositionsError,
@@ -10652,6 +10658,11 @@ const pct = total > 0 ? (occupied / total) * 100 : 0;
               
           <InteractiveMapa
             slots={slots}
+            canCorrectPhysicalStock={
+              permissionEnforcementEnabled
+                ? canUseAppPermissionForUi("stock.physical_correction")
+                : Boolean(currentUser && isAdmin(currentUser.role))
+            }
             onQuickUpdateSlot={async (requestedSlot, expectedSlot) => {
               if (!(await requestAppMutationPermission("stock.physical_correction", "corrigir fisicamente o estoque"))) {
                 return { ok: false };
@@ -10713,7 +10724,6 @@ const pct = total > 0 ? (occupied / total) * 100 : 0;
               }
             }}
             productsList={productsList}
-              currentUser={currentUser}
               e1Layout={warehouseLayout}
               warehousePositions={warehousePositions}
               />

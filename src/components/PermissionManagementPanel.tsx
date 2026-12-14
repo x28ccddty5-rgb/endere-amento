@@ -20,6 +20,7 @@ import type { AppUser } from "./AdminUsersManagement.tsx";
 import {
   applyRoleChanges,
   applyUserOverrideChanges,
+  canUseDraftPermission,
   buildRolePermissionChanges,
   buildUserPermissionChanges,
   createPreviewPermissionMatrix,
@@ -551,13 +552,15 @@ const PermissionEditorBody: React.FC<PermissionEditorBodyProps> = ({
                       const locked = !permission.userOverrideAllowed;
                       const originalDecision = matrix.userOverrides[selectedUserId]?.[permission.key] ?? "inherit";
                       const isPending = decision !== originalDecision;
-                      const draftEffective = locked ? false : decision === "allow" ? true : decision === "deny" ? false : matrix.rolePermissions[selectedUserRole][permission.key];
+                      const draftEffective = selectedUserRole
+                        ? canUseDraftPermission(selectedUserRole, permission.key, matrix.rolePermissions[selectedUserRole], overrideDraft)
+                        : false;
                       return (
                         <div key={permission.key} className={`grid gap-3 px-4 py-3 md:grid-cols-[minmax(0,1fr)_210px] md:items-center ${locked ? "bg-slate-50/50" : "hover:bg-slate-50"}`}>
                           <div className="min-w-0">
                             <p className="flex flex-wrap items-center gap-2 text-sm font-semibold text-slate-800">{permission.label}{locked && <span className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2 py-0.5 text-[9px] font-bold text-slate-500"><LockKeyhole className="h-3 w-3" /> Não delegável</span>}</p>
                             <p className="mt-1 text-xs leading-relaxed text-slate-500">{permission.description}</p>
-                            <p className="mt-1 text-[10px] text-slate-400">Perfil-base: {matrix.rolePermissions[selectedUserRole][permission.key] ? "Permitido" : "Negado"} · Acesso no rascunho: <span className={draftEffective ? "font-bold text-emerald-700" : "font-bold text-slate-500"}>{draftEffective ? "Permitido" : "Negado"}</span>{isPending ? " · alteração pendente" : ""}</p>
+                            <p className="mt-1 text-[10px] text-slate-400">Perfil-base: {matrix.rolePermissions[selectedUserRole][permission.key] ? "Permitido" : "Negado"} · Acesso efetivo no rascunho: <span className={draftEffective ? "font-bold text-emerald-700" : "font-bold text-slate-500"}>{draftEffective ? "Permitido" : "Negado"}</span>{isPending ? " · alteração pendente" : ""}</p>
                           </div>
                           <div>
                             <label className="mb-1 block text-[10px] font-bold uppercase tracking-wide text-slate-500">Decisão individual</label>

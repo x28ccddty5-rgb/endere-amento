@@ -5,14 +5,13 @@ import { jsPDF } from "jspdf";
 import { WarehouseLayoutEntry, WarehousePositionConfig, WarehouseSlot, Product } from "../types";
 import { Map, Info, User, Calendar, Sliders, Check, Hammer, Package } from "lucide-react";
 import { VerticalModuleMap } from "./VerticalModuleMap";
-import { isAdmin } from "../constants/permissions";
 import { getE1ActiveLayout, getE1CapacityMap, getE1TotalCapacity } from "../lib/warehouseLayout";
 
 interface InteractiveMapaProps {
   slots: WarehouseSlot[];
   onQuickUpdateSlot: (updatedSlot: WarehouseSlot, expectedSlot: WarehouseSlot) => Promise<{ ok: boolean; selectedSlotId?: string | null }>;
   productsList: Product[];
-  currentUser: any;
+  canCorrectPhysicalStock: boolean;
   e1Layout: WarehouseLayoutEntry[];
   warehousePositions: WarehousePositionConfig[];
 }
@@ -21,12 +20,12 @@ export const InteractiveMapa: React.FC<InteractiveMapaProps> = ({
   slots,
   onQuickUpdateSlot,
   productsList,
-  currentUser,
+  canCorrectPhysicalStock,
   e1Layout,
   warehousePositions
 }) => {
 
-  const isReadOnly = !isAdmin(currentUser?.role);
+  const isReadOnly = !canCorrectPhysicalStock;
   
   const [selectedEstoque, setSelectedEstoque] = useState<string>("1");
 
